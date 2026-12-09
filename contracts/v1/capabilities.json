@@ -1,0 +1,173 @@
+{
+  "fixture_version": "1",
+  "api": "capabilities",
+  "notes": "⑦ 契约自描述：视图/命令/事件/Op 注册表 + 限制 + 错误码全集。用它与其余 fixture、Rust 注册表三方双向校验；缺一项即测试红（ADR-0007）。",
+  "cases": [
+    {
+      "name": "能力清单（v1 冻结面）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/capabilities",
+        "query": {}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.capabilities.v1",
+          "api_version": "v1",
+          "views": [
+            "today",
+            "tasks",
+            "task/{id}",
+            "inbox",
+            "executions",
+            "sources",
+            "summary-stats",
+            "triggers",
+            "logs",
+            "dispatches",
+            "triage"
+          ],
+          "commands": [
+            "task.add",
+            "task.update",
+            "task.reorder",
+            "task.note",
+            "task.done",
+            "task.reopen",
+            "task.delete",
+            "task.restore",
+            "task.list",
+            "task.show",
+            "session.attach",
+            "session.detach",
+            "source.test",
+            "events.tail",
+            "summary.stats",
+            "task.claim",
+            "task.beat"
+          ],
+          "events": [
+            "task.created",
+            "task.updated",
+            "task.completed",
+            "task.reopened",
+            "task.deleted",
+            "task.restored",
+            "task.noted",
+            "item.created",
+            "item.updated",
+            "item.deleted",
+            "group.created",
+            "group.renamed",
+            "group.archived",
+            "dimension.set",
+            "execution.started",
+            "execution.finished",
+            "execution.lost",
+            "triage.recorded",
+            "dispatch.created",
+            "trigger.created",
+            "trigger.updated",
+            "trigger.deleted",
+            "trigger.fired",
+            "hook.finished"
+          ],
+          "ops": [
+            "task.create",
+            "task.update",
+            "task.reorder",
+            "task.complete",
+            "task.reopen",
+            "task.delete",
+            "task.restore",
+            "task.note",
+            "group.create",
+            "group.rename",
+            "group.archive",
+            "dimension.set",
+            "item.upsert",
+            "triage",
+            "dispatch",
+            "execution.attach",
+            "execution.heartbeat",
+            "execution.finish",
+            "execution.lost",
+            "trigger.create",
+            "trigger.update",
+            "trigger.delete",
+            "trigger.fire",
+            "hook.finish"
+          ],
+          "formats": [
+            "json",
+            "md",
+            "text"
+          ],
+          "limits": {
+            "max_ops_per_batch": 1000,
+            "ingest_max_items": 500,
+            "ingest_max_bytes": 2097152,
+            "default_page_limit": 50,
+            "max_page_limit": 500,
+            "heartbeat_stale_seconds": 300,
+            "undo_window_create_days": 7,
+            "undo_window_other_days": 90
+          },
+          "error_codes": [
+            "invalid_argument",
+            "invalid_config",
+            "invalid_filter",
+            "invalid_field",
+            "invalid_ext",
+            "unsupported_format",
+            "not_found",
+            "view_not_found",
+            "command_not_found",
+            "invalid_event",
+            "unknown_op",
+            "duplicate_entity_op",
+            "missing_mutation_id",
+            "idempotency_conflict",
+            "already_undone",
+            "undo_expired",
+            "undo_conflict",
+            "source_not_configured",
+            "batch_too_large",
+            "too_many_ops",
+            "unauthorized",
+            "forbidden",
+            "not_implemented",
+            "internal_error"
+          ]
+        }
+      }
+    },
+    {
+      "name": "反例：令牌非法",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/capabilities",
+        "query": {},
+        "headers": {
+          "Authorization": "Bearer wrong-token"
+        }
+      },
+      "response": {
+        "status": 401,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "unauthorized",
+            "message": "invalid bearer token",
+            "details": {}
+          }
+        }
+      }
+    }
+  ]
+}

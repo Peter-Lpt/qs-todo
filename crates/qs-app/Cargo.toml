@@ -1,0 +1,58 @@
+[package]
+name = "qs-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "qs-todo 桌面 GUI（CPUI immediate-mode；v1 只做最小窗口，功能页在 v1.1）"
+
+[lib]
+name = "qs_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qs-app"
+path = "src/main.rs"
+
+[dependencies]
+cpui.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+# 只看时间（运行时长/相对时间），不做数据库与业务逻辑。
+time.workspace = true
+
+# macOS 原生集成（Dock 图标 / 菜单栏状态项）：直接连 AppKit，见 src/macos.rs。
+# 只开用到的特性，版本取 registry 里已有的（与 cpui 的 objc2 0.6.x 同代）。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3.2", features = [
+    "NSData",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+] }
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }
+qs-cli.workspace = true
+qs-core.workspace = true
+qs-serve.workspace = true
+qs-store.workspace = true

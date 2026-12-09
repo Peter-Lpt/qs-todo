@@ -1,0 +1,17 @@
+# 构建产物
+/target/
+dist/
+*.dmg
+
+# 本地数据与凭据（程序默认写到 $HOME/.qs-todo；这里兜一份仓库内误建的）
+/.qs-todo/
+.env
+secrets/
+
+# 系统与编辑器
+.DS_Store
+*.log
+
+# 本地私有笔记 / 素材：只作开发输入，不进仓库
+/docs/private/
+/docs/cpui-0.1.4-window-facts.md

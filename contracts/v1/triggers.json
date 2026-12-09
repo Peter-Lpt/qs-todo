@@ -1,0 +1,418 @@
+{
+  "fixture_version": "1",
+  "api": "triggers",
+  "notes": "触发链 v1（ADR-0015）③：trigger CRUD / 启停 / 观察期 / dry-run。列表复用 qs.view.v1，写入返回 qs.batch.v1（批次 id 走 body.mutation_id，实体 id 走 body.id）。",
+  "cases": [
+    {
+      "name": "触发器列表（名字过滤）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/triggers",
+        "query": {
+          "name": "禅道 P0 自动派发"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "triggers",
+          "items": [
+            {
+              "id": "01930f00-0000-7000-8000-0000000000e1",
+              "name": "禅道 P0 自动派发",
+              "enabled": true,
+              "dry_run": false,
+              "when": {
+                "source": "zentao",
+                "conditions": [
+                  {
+                    "field": "priority",
+                    "op": "eq",
+                    "value": "P0"
+                  }
+                ]
+              },
+              "then": {
+                "action": "dispatch",
+                "plan_template": {
+                  "task_id": "01930f00-0000-7000-8000-0000000000b2",
+                  "runner": "dsh",
+                  "repo": "qs-todo",
+                  "brief": "处理 {{item.title}}",
+                  "auto_complete_task": true
+                }
+              },
+              "cooldown_s": 600,
+              "max_per_batch": 5,
+              "fire_count": 1,
+              "ok_count": 1,
+              "last_fired_at": "$ts"
+            }
+          ],
+          "page": {
+            "total": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "新建触发器（plan=create_todo）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triggers",
+        "body": {
+          "id": "01930f00-0000-7000-8000-0000000000e3",
+          "name": "本地 P2 建待办",
+          "when": {
+            "source": "local",
+            "conditions": [
+              {
+                "field": "title",
+                "op": "contains",
+                "value": "周报"
+              }
+            ]
+          },
+          "then": {
+            "action": "create_todo",
+            "plan_template": {
+              "title": "{{item.title}}",
+              "priority": "P2"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "trigger",
+              "entity_id": "01930f00-0000-7000-8000-0000000000e3",
+              "op": "trigger.create",
+              "fields": {
+                "name": {
+                  "was": null,
+                  "now": "本地 P2 建待办"
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "改触发器名字",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "PATCH",
+        "path": "/v1/triggers/01930f00-0000-7000-8000-0000000000e2",
+        "body": {
+          "name": "WPS 周报观察期（改名）"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "trigger",
+              "entity_id": "01930f00-0000-7000-8000-0000000000e2",
+              "op": "trigger.update",
+              "fields": {
+                "name": {
+                  "was": "WPS 周报观察期",
+                  "now": "WPS 周报观察期（改名）"
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "停用触发器",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triggers/01930f00-0000-7000-8000-0000000000e2/disable"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "trigger",
+              "entity_id": "01930f00-0000-7000-8000-0000000000e2",
+              "op": "trigger.update",
+              "fields": {
+                "enabled": {
+                  "was": true,
+                  "now": false
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "启用触发器",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triggers/01930f00-0000-7000-8000-0000000000e2/enable"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "trigger",
+              "entity_id": "01930f00-0000-7000-8000-0000000000e2",
+              "op": "trigger.update",
+              "fields": {
+                "enabled": {
+                  "was": false,
+                  "now": true
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "dry-run 命中：只回将写的 ops 不落库",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triggers/01930f00-0000-7000-8000-0000000000e2/dry-run",
+        "body": {
+          "items": [
+            {
+              "id": "draft-1",
+              "source_id": "wps",
+              "title": "周报 2026-W49"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": null,
+          "changes": [],
+          "undo_hint": null,
+          "dry_run": true,
+          "trigger_id": "01930f00-0000-7000-8000-0000000000e2",
+          "matched": [
+            {
+              "item_id": "draft-1",
+              "title": "周报 2026-W49"
+            }
+          ],
+          "ops": [
+            {
+              "op": "task.create",
+              "title": "周报 2026-W49",
+              "priority": "P2",
+              "due_at": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "dry-run 未命中：空计划",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triggers/01930f00-0000-7000-8000-0000000000e2/dry-run",
+        "body": {
+          "items": [
+            {
+              "id": "draft-2",
+              "source_id": "wps",
+              "title": "无关通知"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": null,
+          "changes": [],
+          "undo_hint": null,
+          "dry_run": true,
+          "trigger_id": "01930f00-0000-7000-8000-0000000000e2",
+          "matched": [],
+          "ops": []
+        }
+      }
+    },
+    {
+      "name": "删除触发器",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/triggers/01930f00-0000-7000-8000-0000000000e3"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "trigger",
+              "entity_id": "01930f00-0000-7000-8000-0000000000e3",
+              "op": "trigger.delete",
+              "fields": {
+                "deleted_at": {
+                  "was": null,
+                  "now": "$ts"
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "删除后列表为空",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/triggers",
+        "query": {
+          "name": "本地 P2 建待办"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "triggers",
+          "items": [],
+          "page": {
+            "total": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：触发器不存在",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "PATCH",
+        "path": "/v1/triggers/01930f00-0000-7000-8000-0000000000ff",
+        "body": {
+          "name": "x"
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "not_found",
+            "message": "trigger not found",
+            "details": {
+              "entity": "trigger",
+              "entity_id": "01930f00-0000-7000-8000-0000000000ff",
+              "op": "trigger.update"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：缺少 name",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triggers",
+        "body": {
+          "when": {
+            "source": "local"
+          },
+          "then": {
+            "action": "create_todo",
+            "plan_template": {
+              "title": "x"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "invalid_argument",
+            "message": "missing field: name",
+            "details": {
+              "field": "name"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

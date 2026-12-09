@@ -1,0 +1,48 @@
+{
+  "page": 1,
+  "total": 3,
+  "limit": 2,
+  "tasks": [
+    {
+      "id": 501,
+      "project": 11,
+      "execution": 7,
+      "module": 3,
+      "story": 0,
+      "name": "实现导出接口",
+      "type": "devel",
+      "pri": 1,
+      "estimate": 8,
+      "left": 4,
+      "deadline": "2026-12-15",
+      "consumed": 4,
+      "status": "doing",
+      "desc": "导出 CSV。",
+      "openedBy": {"id": 2, "account": "alice"},
+      "openedDate": "2026-12-01T03:00:00Z",
+      "lastEditedDate": "2026-12-07T09:00:00Z",
+      "assignedTo": {"id": 3, "account": "bob"},
+      "estStarted": "2026-12-02",
+      "realStarted": "2026-12-02T01:00:00Z"
+    },
+    {
+      "id": 502,
+      "project": 11,
+      "execution": 7,
+      "module": 0,
+      "story": 0,
+      "name": "补充单元测试",
+      "type": "devel",
+      "pri": 2,
+      "estimate": 4,
+      "left": 4,
+      "deadline": "0000-00-00",
+      "consumed": 0,
+      "status": "wait",
+      "desc": "",
+      "openedBy": {"id": 2, "account": "alice"},
+      "openedDate": "2026-12-05T06:30:00Z",
+      "assignedTo": "bob"
+    }
+  ]
+}

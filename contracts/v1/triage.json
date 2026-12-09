@@ -1,0 +1,165 @@
+{
+  "fixture_version": "1",
+  "api": "triage",
+  "notes": "触发链 v1（ADR-0015）①：triage 状态机收敛为 valid/invalid/done/other；invalid|done|other 可不带 reason/note（一键分诊），valid 必须引用 task_id 或 dispatch_id。",
+  "cases": [
+    {
+      "name": "无效分诊（带 reason）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triage",
+        "body": {
+          "id": "01930f00-0000-7000-8000-0000000000c1",
+          "item_id": "01930f00-0000-7000-8000-0000000000b1",
+          "state": "other",
+          "reason": "expired",
+          "actor": "rule"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "triage",
+              "entity_id": "01930f00-0000-7000-8000-0000000000c1",
+              "op": "triage.recorded",
+              "fields": {
+                "item_id": {
+                  "was": null,
+                  "now": "01930f00-0000-7000-8000-0000000000b1"
+                },
+                "state": {
+                  "was": null,
+                  "now": "other"
+                },
+                "reason": {
+                  "was": null,
+                  "now": "expired"
+                },
+                "actor": {
+                  "was": null,
+                  "now": "rule"
+                }
+              }
+            },
+            {
+              "seq": "$int",
+              "entity": "item",
+              "entity_id": "01930f00-0000-7000-8000-0000000000b1",
+              "op": "item.updated",
+              "fields": {
+                "status": {
+                  "was": "new",
+                  "now": "triaged"
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "分诊列表（state 过滤）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/triage",
+        "query": {
+          "state": "other"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "triage",
+          "items": [
+            {
+              "id": "01930f00-0000-7000-8000-0000000000c1",
+              "item_id": "01930f00-0000-7000-8000-0000000000b1",
+              "state": "other",
+              "reason": "expired",
+              "note": null,
+              "actor": "rule",
+              "task_id": null,
+              "dispatch_id": null,
+              "batch_id": "$uuid",
+              "at": "$ts"
+            }
+          ],
+          "page": {
+            "total": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：item 不存在",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triage",
+        "body": {
+          "item_id": "missing",
+          "state": "invalid",
+          "reason": "not_mine"
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "not_found",
+            "message": "item not found",
+            "details": {
+              "entity": "item",
+              "entity_id": "missing",
+              "op": "triage"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：valid 未引用任务/派发",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/triage",
+        "body": {
+          "item_id": "01930f00-0000-7000-8000-0000000000b1",
+          "state": "valid"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "invalid_argument",
+            "message": "triage(valid) requires task_id or dispatch_id",
+            "details": {
+              "op": "triage",
+              "field": "task_id"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

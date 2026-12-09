@@ -1,0 +1,9 @@
+{
+  "profile": {
+    "id": 3,
+    "type": "inside",
+    "dept": {"id": 1, "name": "研发"},
+    "account": "bob",
+    "realname": "Bob"
+  }
+}

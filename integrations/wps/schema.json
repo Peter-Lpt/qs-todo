@@ -1,0 +1,56 @@
+{
+  "properties": {
+    "cli": {
+      "default": "",
+      "description": "WPS CLI 可执行文件的路径：留空读环境变量 QS_WPS_CLI；两者都缺则报配置错（支持 ~ 展开）",
+      "type": "string"
+    },
+    "due_column": {
+      "default": "截止时间",
+      "description": "截止时间列名（可留空；日期无时区的按 UTC 标注）",
+      "type": "string"
+    },
+    "limit": {
+      "default": 100,
+      "description": "单次最多拉取行数，默认 100，上限 100（记录接口按页取）",
+      "type": "integer"
+    },
+    "link": {
+      "description": "待办表格的 kdocs.cn 链接（/l/ 分享链接或带 fileId 的工作空间链接）",
+      "type": "string"
+    },
+    "python": {
+      "default": "python3",
+      "description": "Python 解释器（脚本用标准库，python3 即可）",
+      "type": "string"
+    },
+    "resolve_script": {
+      "default": "",
+      "description": "链接解析脚本的路径（把分享链接换成 drive_id/file_id）：留空读环境变量 QS_WPS_RESOLVE_SCRIPT；两者都缺则报配置错（支持 ~ 展开）",
+      "type": "string"
+    },
+    "sheet": {
+      "description": "可选：数据表名或 ID；不填取第一张多维表",
+      "type": "string"
+    },
+    "status_column": {
+      "default": "状态",
+      "description": "状态列名（可留空）",
+      "type": "string"
+    },
+    "timeout_ms": {
+      "default": 25000,
+      "description": "单次 CLI 调用超时（毫秒），默认 25000，夹到 [100, 30000]",
+      "type": "integer"
+    },
+    "title_column": {
+      "default": "标题",
+      "description": "标题列名（该列为空的行会被丢弃）",
+      "type": "string"
+    }
+  },
+  "required": [
+    "link"
+  ],
+  "type": "object"
+}

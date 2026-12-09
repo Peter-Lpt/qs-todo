@@ -1,0 +1,33 @@
+[
+  {
+    "id": 1001,
+    "iid": 42,
+    "project_id": 7,
+    "title": "修复登录接口 500",
+    "description": "登录偶发 500，需要排查。",
+    "state": "opened",
+    "created_at": "2026-12-01T02:10:00.000Z",
+    "updated_at": "2026-12-07T09:15:00.000Z",
+    "due_date": "2026-12-20",
+    "labels": ["bug", "P1"],
+    "author": {"id": 2, "username": "alice", "name": "Alice"},
+    "assignees": [{"id": 3, "username": "bob"}],
+    "web_url": "https://gitlab.example.com/group/project/-/issues/42",
+    "references": {"short": "#42", "relative": "#42", "full": "group/project#42"}
+  },
+  {
+    "id": 1002,
+    "iid": 43,
+    "project_id": 7,
+    "title": "补充发布说明",
+    "description": null,
+    "state": "opened",
+    "created_at": "2026-12-02T02:10:00.000Z",
+    "updated_at": "2026-12-07T10:00:00.000Z",
+    "due_date": null,
+    "labels": [],
+    "author": {"id": 4, "username": "carol"},
+    "assignees": [],
+    "web_url": "https://gitlab.example.com/group/project/-/issues/43"
+  }
+]

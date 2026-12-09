@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "properties": {
+    "base_url": {
+      "type": "string",
+      "description": "GitLab 实例根地址（不含 /api/v4），如 https://gitlab.example.com",
+      "default": "https://gitlab.example.com"
+    },
+    "project_id": {
+      "type": "string",
+      "description": "项目 ID（数字）或命名空间/项目路径（如 group/project，适配器负责 URL 编码）"
+    },
+    "state": {
+      "type": "string",
+      "description": "issue 状态过滤（GitLab state 参数）",
+      "enum": ["opened", "closed", "all"],
+      "default": "opened"
+    },
+    "per_page": {
+      "type": "integer",
+      "description": "单页条数，GitLab 上限 100",
+      "default": 20
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "description": "单次 HTTP 超时（毫秒），上限 30000（ADR-0011 适配器单次运行 ≤30s）",
+      "default": 10000
+    },
+    "token": {
+      "type": "string",
+      "description": "Personal/Project Access Token（PRIVATE-TOKEN 头；scope 至少 api）",
+      "x-secret": true
+    }
+  },
+  "required": ["base_url", "project_id", "token"]
+}

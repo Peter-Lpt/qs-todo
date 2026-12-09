@@ -1,0 +1,47 @@
+{
+  "properties": {
+    "base_url": {
+      "description": "可选：禅道根地址（如 http://zentao.example.com/zentao），用于生成 Bug 链接；不填则不生成",
+      "type": "string"
+    },
+    "limit": {
+      "default": 50,
+      "description": "最多拉取条数，默认 50，上限 500（内核单批上限）",
+      "type": "integer"
+    },
+    "module": {
+      "description": "可选：只看模块名含该关键词（或模块 ID 等于该值）的 Bug",
+      "type": "string"
+    },
+    "python": {
+      "default": "python3",
+      "description": "Python 解释器（脚本用标准库，python3 即可）",
+      "type": "string"
+    },
+    "script": {
+      "default": "",
+      "description": "「我的 Bug」拉取脚本的路径（用 python3 执行）：留空读环境变量 QS_ZENTAO_BUGS_SCRIPT；两者都缺则报配置错（支持 ~ 展开）",
+      "type": "string"
+    },
+    "timeout_ms": {
+      "default": 20000,
+      "description": "单次命令超时（毫秒），默认 20000，夹到 [100, 30000]",
+      "type": "integer"
+    },
+    "type": {
+      "default": "assignedTo",
+      "description": "查询口径：指派给我/由我创建/由我解决/由我关闭",
+      "enum": [
+        "assignedTo",
+        "createdBy",
+        "resolvedBy",
+        "closedBy"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "script"
+  ],
+  "type": "object"
+}

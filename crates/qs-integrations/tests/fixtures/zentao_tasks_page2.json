@@ -1,0 +1,25 @@
+{
+  "page": 2,
+  "total": 3,
+  "limit": 2,
+  "tasks": [
+    {
+      "id": 503,
+      "project": 11,
+      "execution": 7,
+      "name": "更新接口文档",
+      "type": "doc",
+      "pri": 3,
+      "estimate": 2,
+      "left": 0,
+      "deadline": "2026-12-10",
+      "consumed": 2,
+      "status": "done",
+      "desc": "同步 OpenAPI。",
+      "openedBy": {"id": 4, "account": "carol"},
+      "openedDate": "2026-11-28T08:00:00Z",
+      "lastEditedDate": "2026-12-06T08:00:00Z",
+      "assignedTo": {"id": 3, "account": "bob"}
+    }
+  ]
+}

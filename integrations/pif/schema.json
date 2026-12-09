@@ -1,0 +1,37 @@
+{
+  "properties": {
+    "limit": {
+      "default": 50,
+      "description": "最多拉取条数，默认 50，上限 500（内核单批上限）",
+      "type": "integer"
+    },
+    "python": {
+      "default": "python3",
+      "description": "Python 解释器（脚本用标准库，python3 即可）",
+      "type": "string"
+    },
+    "script": {
+      "default": "",
+      "description": "PIF 拉取脚本的路径（用 python3 执行）：留空读环境变量 QS_PIF_SCRIPT；两者都缺则报配置错（支持 ~ 展开）",
+      "type": "string"
+    },
+    "state": {
+      "default": "all",
+      "description": "读取状态过滤：未读 / 全部",
+      "enum": [
+        "unread",
+        "all"
+      ],
+      "type": "string"
+    },
+    "timeout_ms": {
+      "default": 25000,
+      "description": "单次命令超时（毫秒），默认 25000，夹到 [100, 30000]",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "script"
+  ],
+  "type": "object"
+}

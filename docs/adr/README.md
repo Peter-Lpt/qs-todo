@@ -1,0 +1,24 @@
+# qs-todo ADR 索引
+
+> 契约期不可逆决策的正式记录。改动 = 新 ADR + 新 fixture 版本（`/v1` 只加法，破坏性升 `/v2`）。
+> 索引优先看 [`../contract/I1-I8.md`](../contract/I1-I8.md)。
+
+| # | 标题 | 对应 |
+|---|---|---|
+| [0001](0001-row-contract.md) | 行契约：ID/时间/rev/软删/changes | I1 |
+| [0002](0002-mutation-batch.md) | 唯一写入口：批次 Op + 事务 | I2 |
+| [0003](0003-event-model.md) | 事件模型：单向由 changes 派生 | I3 |
+| [0004](0004-view-projection.md) | 查询投影：view + filters + fields | I4 |
+| [0005](0005-dual-db.md) | 双库边界：领域 / 设备，唯一持库进程 | I5 |
+| [0006](0006-process-boundary.md) | 进程边界：唯一持库进程 + 本地 API | I6 |
+| [0007](0007-api-versioning.md) | API 版本规则：只做加法 | I7 |
+| [0008](0008-ext-and-version.md) | 扩展位 ext 与响应版本字段 | I8 |
+| [0009](0009-process-lifecycle.md) | 进程生命周期：qs-serve / CLI 拉起 / GUI 客户端 | G1 |
+| [0010](0010-idempotency-undo.md) | 幂等 id 与 undo 冲突语义 | G2 |
+| [0011](0011-ingest-dedupe-cursor.md) | 入站去重键、cursor 与失败语义 | G3 |
+| [0012](0012-integration-config.md) | 集成配置契约（注册表/schema/凭据引用/测连） | I9 |
+| [0013](0013-execution-session.md) | 执行/会话契约（N:M、心跳、lost、显式完成） | I10 |
+| [0014](0014-agent-access.md) | Agent 接入契约（skill/hook/spawn） | I11 |
+| [0015](0015-trigger-chain.md) | 触发链 v1：分诊/触发器/派发/hook/日志（qs.db v4） | I1–I3 |
+| [0016](0016-integrations-framework.md) | 集成适配层：独立 crate + transport 抽象 + cursor 自管 | I9 |
+| [0017](0017-task-detail-and-manual-order.md) | 任务详情编辑（description）与手动排序（sort / task.reorder） | I1 / I2 / I4 / I7 |

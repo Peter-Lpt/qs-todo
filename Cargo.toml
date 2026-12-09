@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+qs-core = { path = "crates/qs-core" }
+qs-store = { path = "crates/qs-store" }
+qs-api = { path = "crates/qs-api" }
+qs-serve = { path = "crates/qs-serve" }
+qs-cli = { path = "crates/qs-cli" }
+
+anyhow = "1"
+axum = "0.8"
+cpui = "0.1.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+uuid = { version = "1", features = ["serde", "v7"] }

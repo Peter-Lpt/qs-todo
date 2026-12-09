@@ -1,0 +1,194 @@
+{
+  "fixture_version": "1",
+  "api": "events",
+  "notes": "⑤ 事：SSE 续传 + 历史 + webhook 订阅。事件只由 changes 单向派生（ADR-0003），SSE id = changes.seq。",
+  "cases": [
+    {
+      "name": "历史事件（since + limit）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/events",
+        "query": {
+          "since": "40",
+          "limit": "2"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.events.v1",
+          "head": 42,
+          "events": [
+            {
+              "version": "qs.event.v1",
+              "name": "task.completed",
+              "at": "2026-12-08T09:00:00.000Z",
+              "entity": "task",
+              "entity_id": "01930f00-0000-7000-8000-000000000001",
+              "payload": {
+                "seq": 41,
+                "mutation_id": "01930f00-0000-7000-8000-0000000000a2",
+                "op": "task.complete",
+                "fields": {
+                  "status": {
+                    "was": "todo",
+                    "now": "done"
+                  },
+                  "completed_at": {
+                    "was": null,
+                    "now": "$ts"
+                  }
+                }
+              }
+            },
+            {
+              "version": "qs.event.v1",
+              "name": "task.updated",
+              "at": "2026-12-08T09:01:00.000Z",
+              "entity": "task",
+              "entity_id": "01930f00-0000-7000-8000-000000000003",
+              "payload": {
+                "seq": 42,
+                "mutation_id": "01930f00-0000-7000-8000-0000000000a3",
+                "op": "task.update",
+                "fields": {
+                  "title": {
+                    "was": "旧标题",
+                    "now": "改标题"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "SSE 首帧（id = changes.seq）",
+      "kind": "positive",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/events",
+        "query": {},
+        "headers": {
+          "Accept": "text/event-stream",
+          "Last-Event-ID": "40"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body_text": "id: 41\nevent: task.completed\ndata: {\"at\":\"2026-12-08T09:00:00.000Z\",\"entity\":\"task\",\"entity_id\":\"01930f00-0000-7000-8000-000000000001\",\"name\":\"task.completed\",\"payload\":{\"fields\":{\"completed_at\":{\"now\":\"2026-12-08T09:00:00.000Z\",\"was\":null},\"status\":{\"now\":\"done\",\"was\":\"todo\"}},\"mutation_id\":\"01930f00-0000-7000-8000-0000000000a2\",\"op\":\"task.complete\",\"seq\":41},\"version\":\"qs.event.v1\"}\n\n"
+      }
+    },
+    {
+      "name": "SSE 断线过旧（reset 帧）",
+      "kind": "positive",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/events",
+        "query": {},
+        "headers": {
+          "Accept": "text/event-stream",
+          "Last-Event-ID": "1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body_text": "event: reset\ndata: {\"head\":128}\n\n"
+      }
+    },
+    {
+      "name": "创建 webhook 订阅",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/subscriptions",
+        "body": {
+          "url": "https://example.com/qs-hook",
+          "events": [
+            "task.completed",
+            "execution.finished"
+          ],
+          "secret": "s3cr3t-value"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.subscriptions.v1",
+          "id": "$uuid",
+          "url": "https://example.com/qs-hook",
+          "events": [
+            "task.completed",
+            "execution.finished"
+          ],
+          "secret_set": true,
+          "created_at": "$ts"
+        }
+      }
+    },
+    {
+      "name": "反例：订阅 url 非法",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/subscriptions",
+        "body": {
+          "url": "ftp://example.com/x",
+          "events": [
+            "task.completed"
+          ],
+          "secret": "x"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "invalid_argument",
+            "message": "subscription url must be http(s)",
+            "details": {
+              "field": "url"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：订阅未知事件名",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/subscriptions",
+        "body": {
+          "url": "https://example.com/x",
+          "events": [
+            "task.exploded"
+          ],
+          "secret": "x"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "invalid_event",
+            "message": "unknown event name: task.exploded",
+            "details": {
+              "event": "task.exploded"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

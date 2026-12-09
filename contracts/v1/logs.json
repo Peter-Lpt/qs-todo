@@ -1,0 +1,119 @@
+{
+  "fixture_version": "1",
+  "api": "logs",
+  "notes": "触发链 v1（ADR-0015）⑤：logs 派生查询（level/category/trace/q/时间窗）。日志由触发器/派发/hook 写入，不在 changes 里（I3-1 事件数==changes 数）。",
+  "cases": [
+    {
+      "name": "日志列表（category + level）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/logs",
+        "query": {
+          "category": "trigger",
+          "level": "info"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "logs",
+          "items": [
+            {
+              "id": "$uuid",
+              "at": "$ts",
+              "level": "info",
+              "category": "trigger",
+              "trace_id": "$any",
+              "trigger_id": "01930f00-0000-7000-8000-0000000000e1",
+              "batch_id": "$any",
+              "execution_id": null,
+              "message": "matched 1 item(s), applied 1 change(s)"
+            }
+          ],
+          "page": {
+            "total": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "关键字过滤（q → like）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/logs",
+        "query": {
+          "q": "matched"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "logs",
+          "items": [
+            {
+              "message": "matched 1 item(s), applied 1 change(s)"
+            }
+          ],
+          "page": {
+            "total": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "无 error 日志",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/logs",
+        "query": {
+          "level": "error"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "logs",
+          "items": [],
+          "page": {
+            "total": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：since 不是时间戳",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/logs",
+        "query": {
+          "since": "not-a-ts"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "invalid_filter",
+            "message": "invalid time filter value: not-a-ts",
+            "details": {
+              "field": "at",
+              "value": "not-a-ts"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

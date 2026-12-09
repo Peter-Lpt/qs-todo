@@ -1,0 +1,15 @@
+[package]
+name = "qs-integrations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "qs-todo 集成适配层：schema 驱动的 adapter（GitLab/禅道 REST + 禅道我的Bug/PIF/WPS 本机 CLI 桥接），不持有数据库"
+
+[dependencies]
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true

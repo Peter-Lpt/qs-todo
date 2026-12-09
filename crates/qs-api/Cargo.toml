@@ -1,0 +1,14 @@
+[package]
+name = "qs-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "qs-todo API 协议层：响应包类型、错误信封、渲染格式（不依赖存储与 UI）"
+
+[dependencies]
+qs-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

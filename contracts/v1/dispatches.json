@@ -1,0 +1,147 @@
+{
+  "fixture_version": "1",
+  "api": "dispatches",
+  "notes": "触发链 v1（ADR-0015）③：dispatch 派发单。触发器的 dispatch 计划会写一条派发并把任务置 dispatched；手工派发同样走 `dispatch` op。",
+  "cases": [
+    {
+      "name": "派发列表（按触发器）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/dispatches",
+        "query": {
+          "trigger_id": "01930f00-0000-7000-8000-0000000000e1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "dispatches",
+          "items": [
+            {
+              "id": "$uuid",
+              "task_id": "01930f00-0000-7000-8000-0000000000b2",
+              "trigger_id": "01930f00-0000-7000-8000-0000000000e1",
+              "status": "pending",
+              "runner": "dsh",
+              "repo": "qs-todo",
+              "brief": "处理 禅道 P0 缺陷：登录失败",
+              "auto_complete_task": true,
+              "created_at": "$ts"
+            }
+          ],
+          "page": {
+            "total": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "手工派发",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/dispatches",
+        "body": {
+          "task_id": "01930f00-0000-7000-8000-0000000000b2",
+          "runner": "dsh",
+          "repo": "qs-todo",
+          "brief": "手工派发",
+          "auto_complete_task": false
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "dispatch",
+              "entity_id": "$uuid",
+              "op": "dispatch",
+              "fields": {
+                "task_id": {
+                  "was": null,
+                  "now": "01930f00-0000-7000-8000-0000000000b2"
+                },
+                "runner": {
+                  "was": null,
+                  "now": "dsh"
+                },
+                "brief": {
+                  "was": null,
+                  "now": "手工派发"
+                },
+                "status": {
+                  "was": null,
+                  "now": "pending"
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "非 accepted 派发为空",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/dispatches",
+        "query": {
+          "status": "accepted"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "dispatches",
+          "items": [],
+          "page": {
+            "total": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：派发目标任务不存在",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/dispatches",
+        "body": {
+          "task_id": "missing",
+          "runner": "dsh"
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "not_found",
+            "message": "task not found",
+            "details": {
+              "entity": "task",
+              "entity_id": "missing",
+              "op": "dispatch"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

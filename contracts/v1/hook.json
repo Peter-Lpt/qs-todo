@@ -1,0 +1,136 @@
+{
+  "fixture_version": "1",
+  "api": "hook",
+  "notes": "触发链 v1（ADR-0015）④：hook.finish 幂等（同一 hook_event_id 只处理一次），只把任务置 done，不改写其他状态；重复回调返回空 changes。",
+  "cases": [
+    {
+      "name": "hook 完成回调：置任务 done",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/hook/finish",
+        "body": {
+          "hook_event_id": "evt-contract-1",
+          "task_id": "01930f00-0000-7000-8000-0000000000b2",
+          "status": "done",
+          "summary": "已修复"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "task",
+              "entity_id": "01930f00-0000-7000-8000-0000000000b2",
+              "op": "task.complete",
+              "fields": {
+                "status": {
+                  "was": "todo",
+                  "now": "done"
+                },
+                "state": {
+                  "was": "dispatched",
+                  "now": "done"
+                },
+                "done_source": {
+                  "was": null,
+                  "now": "hook"
+                },
+                "hook_done_at": {
+                  "was": null,
+                  "now": "$ts"
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "重复回调幂等：空 changes",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/hook/finish",
+        "body": {
+          "hook_event_id": "evt-contract-1",
+          "task_id": "01930f00-0000-7000-8000-0000000000b2",
+          "status": "done"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "changes": []
+        }
+      }
+    },
+    {
+      "name": "hook 日志",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/logs",
+        "query": {
+          "category": "hook"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "logs",
+          "items": [
+            {
+              "level": "info",
+              "category": "hook",
+              "message": "hook finished: done"
+            }
+          ],
+          "page": {
+            "total": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：无法解析执行/任务",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/hook/finish",
+        "body": {
+          "hook_event_id": "evt-contract-x"
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "not_found",
+            "message": "hook.finish resolved no execution or task",
+            "details": {
+              "entity": "hook",
+              "hook_event_id": "evt-contract-x"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

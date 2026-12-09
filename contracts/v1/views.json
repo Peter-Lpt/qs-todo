@@ -1,0 +1,251 @@
+{
+  "fixture_version": "1",
+  "api": "views",
+  "notes": "③ 查 + ④ 渲。同一投影换编码：json/md/text 的字段集合必须相等（ADR-0004）。任务列表视图支持 order 参数：manual=按 sort,created_at 排（GUI 拖拽后的手动顺序），updated=各视图现状排序（默认，不变）。",
+  "default_field_set": ["id", "rev", "title", "status", "priority", "due_at", "group_id", "updated_at", "executing"],
+  "cases": [
+    {
+      "name": "today 视图（json）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/today",
+        "query": {"limit": "50"}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "today",
+          "as_of": "$ts",
+          "rev": "$int",
+          "items": [
+            {
+              "id": "01930f00-0000-7000-8000-000000000001",
+              "rev": 3,
+              "title": "写周报",
+              "status": "todo",
+              "priority": "P2",
+              "due_at": "2026-12-08T14:00:00.000Z",
+              "group_id": "g_work",
+              "updated_at": "2026-12-08T09:00:00.000Z",
+              "executing": false
+            }
+          ],
+          "page": {"next_cursor": null, "total": 1},
+          "stats": {"todo": 1, "done": 0, "overdue": "$int"}
+        }
+      }
+    },
+    {
+      "name": "tasks 视图（filter + fields 收窄）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/tasks",
+        "query": {"filter.status": "todo", "fields": "id,title", "limit": "2"}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "tasks",
+          "as_of": "$ts",
+          "rev": "$int",
+          "items": [
+            {"id": "01930f00-0000-7000-8000-000000000001", "title": "写周报"},
+            {"id": "01930f00-0000-7000-8000-000000000003", "title": "改标题"}
+          ],
+          "page": {"next_cursor": null, "total": 2},
+          "stats": {"todo": 2, "done": 0}
+        }
+      }
+    },
+    {
+      "name": "tasks 视图 order=manual（按 sort 排）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/tasks",
+        "query": {
+          "order": "manual",
+          "fields": "id,title,sort",
+          "limit": "10"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "tasks",
+          "as_of": "$ts",
+          "rev": "$int",
+          "items": [
+            {
+              "id": "01930f00-0000-7000-8000-000000000003",
+              "title": "改标题",
+              "sort": 0
+            },
+            {
+              "id": "01930f00-0000-7000-8000-000000000001",
+              "title": "写周报",
+              "sort": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "tasks 视图（时间比较过滤）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/tasks",
+        "query": {"filter.due_at__lte": "2026-12-09T23:59:59Z", "filter.status": "todo"}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "tasks",
+          "as_of": "$ts",
+          "rev": "$int",
+          "items": [{"id": "01930f00-0000-7000-8000-000000000001", "title": "写周报"}],
+          "page": {"next_cursor": null, "total": 1},
+          "stats": {}
+        }
+      }
+    },
+    {
+      "name": "单实体视图 task/{id}",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/task/01930f00-0000-7000-8000-000000000001",
+        "query": {}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "task/01930f00-0000-7000-8000-000000000001",
+          "as_of": "$ts",
+          "rev": "$int",
+          "items": [
+            {
+              "id": "01930f00-0000-7000-8000-000000000001",
+              "rev": 3,
+              "title": "写周报",
+              "status": "todo",
+              "priority": "P2",
+              "due_at": "2026-12-08T14:00:00.000Z",
+              "group_id": "g_work",
+              "updated_at": "2026-12-08T09:00:00.000Z",
+              "executing": false
+            }
+          ],
+          "page": {"next_cursor": null, "total": 1},
+          "stats": {}
+        }
+      }
+    },
+    {
+      "name": "渲染 md（与 json 同字段集合）",
+      "kind": "positive",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/tasks",
+        "query": {"filter.status": "todo", "limit": "1", "format": "md"}
+      },
+      "response": {
+        "status": 200,
+        "body_text": "| id | rev | title | status | priority | due_at | group_id | updated_at | executing |\n|---|---|---|---|---|---|---|---|---|\n| 01930f00-0000-7000-8000-000000000001 | 3 | 写周报 | todo | P2 | 2026-12-08T14:00:00.000Z | g_work | 2026-12-08T09:00:00.000Z | false |\n"
+      }
+    },
+    {
+      "name": "渲染 text（与 json 同字段集合）",
+      "kind": "positive",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/tasks",
+        "query": {"filter.status": "todo", "limit": "1", "format": "text"}
+      },
+      "response": {
+        "status": 200,
+        "body_text": "id\trev\ttitle\tstatus\tpriority\tdue_at\tgroup_id\tupdated_at\texecuting\n01930f00-0000-7000-8000-000000000001\t3\t写周报\ttodo\tP2\t2026-12-08T14:00:00.000Z\tg_work\t2026-12-08T09:00:00.000Z\tfalse\n"
+      }
+    },
+    {
+      "name": "反例：未注册 view",
+      "kind": "negative",
+      "match": "exact",
+      "request": {"method": "GET", "path": "/v1/views/nope", "query": {}},
+      "response": {
+        "status": 404,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {"code": "view_not_found", "message": "unknown view: nope", "details": {"view": "nope"}}
+        }
+      }
+    },
+    {
+      "name": "反例：单实体不存在",
+      "kind": "negative",
+      "match": "exact",
+      "request": {"method": "GET", "path": "/v1/views/task/01930f00-0000-7000-8000-0000000000ff", "query": {}},
+      "response": {
+        "status": 404,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {"code": "not_found", "message": "task not found", "details": {"id": "01930f00-0000-7000-8000-0000000000ff"}}
+        }
+      }
+    },
+    {
+      "name": "反例：非法过滤字段",
+      "kind": "negative",
+      "match": "exact",
+      "request": {"method": "GET", "path": "/v1/views/tasks", "query": {"filter.nope": "x"}},
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {"code": "invalid_filter", "message": "filter field not allowed for view tasks: nope", "details": {"field": "nope", "view": "tasks"}}
+        }
+      }
+    },
+    {
+      "name": "反例：fields 超白名单",
+      "kind": "negative",
+      "match": "exact",
+      "request": {"method": "GET", "path": "/v1/views/tasks", "query": {"fields": "id,secret"}},
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {"code": "invalid_field", "message": "field not in view whitelist: secret", "details": {"field": "secret", "view": "tasks"}}
+        }
+      }
+    },
+    {
+      "name": "反例：不支持的 format",
+      "kind": "negative",
+      "match": "exact",
+      "request": {"method": "GET", "path": "/v1/views/tasks", "query": {"format": "yaml"}},
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {"code": "unsupported_format", "message": "supported formats: json, md, text", "details": {"format": "yaml"}}
+        }
+      }
+    }
+  ]
+}

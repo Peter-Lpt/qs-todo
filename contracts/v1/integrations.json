@@ -1,0 +1,94 @@
+{
+  "fixture_version": "1",
+  "api": "integrations",
+  "notes": "新建集成页的内置模板目录（issue 6）：只读、不读库。正例断言 5 个模板按 kind 字典序、push_only 标记与 schema 形状（只断言类型与少数稳定字段，避免把本机 skill 绝对路径写进契约）；反例用错误 token 断言鉴权语义与其它 GET 一致。pif/wps 已从 push-only 改为本机 CLI 桥接 pull。",
+  "cases": [
+    {
+      "name": "正例：5 个内置模板（gitlab/pif/wps/zentao/zentao_bugs，按 kind 字典序）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/integrations",
+        "query": {}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.integrations.v1",
+          "items": [
+            {
+              "kind": "gitlab",
+              "name": "GitLab",
+              "push_only": false,
+              "schema": {
+                "type": "object"
+              },
+              "defaults": {}
+            },
+            {
+              "kind": "pif",
+              "name": "AWS · PIF",
+              "push_only": false,
+              "schema": {
+                "type": "object"
+              },
+              "defaults": {}
+            },
+            {
+              "kind": "wps",
+              "name": "WPS 365 · 表格待办",
+              "push_only": false,
+              "schema": {
+                "type": "object"
+              },
+              "defaults": {}
+            },
+            {
+              "kind": "zentao",
+              "name": "禅道",
+              "push_only": false,
+              "schema": {
+                "type": "object"
+              },
+              "defaults": {}
+            },
+            {
+              "kind": "zentao_bugs",
+              "name": "禅道 · 我的 Bug",
+              "push_only": false,
+              "schema": {
+                "type": "object"
+              },
+              "defaults": {}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "反例：令牌非法 → 401",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/integrations",
+        "query": {},
+        "headers": {
+          "Authorization": "Bearer wrong-token"
+        }
+      },
+      "response": {
+        "status": 401,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "unauthorized",
+            "message": "invalid bearer token",
+            "details": {}
+          }
+        }
+      }
+    }
+  ]
+}

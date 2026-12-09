@@ -1,0 +1,664 @@
+{
+  "fixture_version": "1",
+  "api": "commands",
+  "notes": "⑥ 命令：注册表 + 执行。命令是 CLI/命令面板/MCP 的唯一派生源；写命令返回与 /v1/mutations 相同形状的批次结果。",
+  "cases": [
+    {
+      "name": "命令注册表",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/commands",
+        "query": {}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.commands.v1",
+          "commands": [
+            {
+              "name": "task.add",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "title"
+                ],
+                "properties": {
+                  "title": {
+                    "type": "string"
+                  },
+                  "group_id": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "string"
+                  },
+                  "priority": {
+                    "type": "string"
+                  },
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "source_id": {
+                    "type": "string"
+                  },
+                  "external_id": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.update",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "group_id": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "string"
+                  },
+                  "priority": {
+                    "type": "string"
+                  },
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.reorder",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "ids"
+                ],
+                "properties": {
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.note",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "text"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.done",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "done_source": {
+                    "type": "string",
+                    "enum": [
+                      "user",
+                      "agent"
+                    ]
+                  },
+                  "summary": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.reopen",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.delete",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.restore",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.list",
+              "scope": "read",
+              "args_schema": {
+                "type": "object",
+                "properties": {
+                  "filter.status": {
+                    "type": "string"
+                  },
+                  "limit": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.view.v1"
+              }
+            },
+            {
+              "name": "task.show",
+              "scope": "read",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.view.v1"
+              }
+            },
+            {
+              "name": "session.attach",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "task_id",
+                  "session_id"
+                ],
+                "properties": {
+                  "task_id": {
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "runner": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "session.detach",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "execution_id"
+                ],
+                "properties": {
+                  "execution_id": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "source.test",
+              "scope": "admin",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.source_test.v1"
+              }
+            },
+            {
+              "name": "events.tail",
+              "scope": "read",
+              "args_schema": {
+                "type": "object",
+                "properties": {
+                  "since": {
+                    "type": "integer"
+                  },
+                  "limit": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.events.v1"
+              }
+            },
+            {
+              "name": "summary.stats",
+              "scope": "read",
+              "args_schema": {
+                "type": "object",
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.view.v1"
+              }
+            },
+            {
+              "name": "task.claim",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "runner": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            },
+            {
+              "name": "task.beat",
+              "scope": "write",
+              "args_schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "output_schema": {
+                "$ref": "qs.batch.v1"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "task.add 命令 → mutation 批次",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/commands/task.add",
+        "body": {
+          "args": {
+            "title": "写周报",
+            "group_id": "g_work",
+            "priority": "P2"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "task",
+              "entity_id": "$uuid",
+              "op": "task.create",
+              "fields": {
+                "title": {
+                  "was": null,
+                  "now": "写周报"
+                },
+                "status": {
+                  "was": null,
+                  "now": "todo"
+                },
+                "group_id": {
+                  "was": null,
+                  "now": "g_work"
+                },
+                "priority": {
+                  "was": null,
+                  "now": "P2"
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "task.done 命令（done_source 由命令默认 user）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/commands/task.done",
+        "body": {
+          "args": {
+            "id": "01930f00-0000-7000-8000-000000000001"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "task",
+              "entity_id": "01930f00-0000-7000-8000-000000000001",
+              "op": "task.complete",
+              "fields": {
+                "status": {
+                  "was": "todo",
+                  "now": "done"
+                },
+                "completed_at": {
+                  "was": null,
+                  "now": "$ts"
+                },
+                "done_source": {
+                  "was": null,
+                  "now": "user"
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "task.list 命令 → 视图响应",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/commands/task.list",
+        "body": {
+          "args": {
+            "filter.status": "todo",
+            "limit": 2
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "tasks",
+          "as_of": "$ts",
+          "rev": "$int",
+          "items": [
+            {
+              "id": "01930f00-0000-7000-8000-000000000001",
+              "title": "写周报"
+            },
+            {
+              "id": "01930f00-0000-7000-8000-000000000003",
+              "title": "改标题"
+            }
+          ],
+          "page": {
+            "next_cursor": null,
+            "total": 2
+          },
+          "stats": {
+            "todo": 2,
+            "done": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "task.reorder 命令（批量手动排序）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "POST",
+        "path": "/v1/commands/task.reorder",
+        "body": {
+          "args": {
+            "ids": [
+              "01930f00-0000-7000-8000-000000000003",
+              "01930f00-0000-7000-8000-000000000001"
+            ]
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.batch.v1",
+          "mutation_id": "$uuid",
+          "changes": [
+            {
+              "seq": "$int",
+              "entity": "task",
+              "entity_id": "01930f00-0000-7000-8000-000000000003",
+              "op": "task.reorder",
+              "fields": {
+                "sort": {
+                  "was": 0,
+                  "now": 0
+                }
+              }
+            },
+            {
+              "seq": "$int",
+              "entity": "task",
+              "entity_id": "01930f00-0000-7000-8000-000000000001",
+              "op": "task.reorder",
+              "fields": {
+                "sort": {
+                  "was": 1,
+                  "now": 1
+                }
+              }
+            }
+          ],
+          "undo_hint": {
+            "mutation_id": "$uuid",
+            "kind": "undo",
+            "undoable_until": "$ts"
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：未知命令",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/commands/task.explode",
+        "body": {
+          "args": {}
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "command_not_found",
+            "message": "unknown command: task.explode",
+            "details": {
+              "command": "task.explode"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：命令参数缺失",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "POST",
+        "path": "/v1/commands/task.add",
+        "body": {
+          "args": {
+            "group_id": "g_work"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "invalid_argument",
+            "message": "missing required arg: title",
+            "details": {
+              "command": "task.add",
+              "field": "title"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

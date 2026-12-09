@@ -1,0 +1,22 @@
+[package]
+name = "qs-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "qs-todo 命令行客户端：只经 HTTP 访问 qs-serve（不直连数据库）"
+
+[lib]
+name = "qs_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+qs-core = { path = "../qs-core" }
+reqwest.workspace = true
+serde_json.workspace = true
