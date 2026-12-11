@@ -12,9 +12,8 @@ secrets/
 .DS_Store
 *.log
 
-# 本地私有笔记 / 素材：只作开发输入，不进仓库
-/docs/private/
-/docs/cpui-0.1.4-window-facts.md
+# 本地私有笔记 / 素材：只作开发输入，统一放 .docs/（整目录忽略，不进仓库）
+/.docs/
 
 # 项目配置：真实文件含凭据，只提交 example
 /config/qs.config.json

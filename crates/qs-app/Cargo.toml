@@ -19,6 +19,8 @@ path = "src/main.rs"
 cpui.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
+# 只读项目配置（config/qs.config.json 的 server.addr/token）；qs-core 是纯内核，不碰数据库。
+qs-core.workspace = true
 # 只看时间（运行时长/相对时间），不做数据库与业务逻辑。
 time.workspace = true
 
@@ -53,6 +55,5 @@ axum.workspace = true
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 qs-cli.workspace = true
-qs-core.workspace = true
 qs-serve.workspace = true
 qs-store.workspace = true

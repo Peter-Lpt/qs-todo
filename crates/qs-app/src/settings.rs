@@ -51,8 +51,8 @@ impl ThemeChoice {
 /// 新任务默认截止。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DefaultDue {
-    None,
     #[default]
+    None,
     Today,
     Tomorrow,
 }
@@ -66,12 +66,12 @@ impl DefaultDue {
         }
     }
 
-    /// 未知取值回落默认（Today）。
+    /// 未知取值回落默认（None：不设截止）。
     pub fn parse(value: &str) -> Self {
         match value {
-            "none" => DefaultDue::None,
+            "today" => DefaultDue::Today,
             "tomorrow" => DefaultDue::Tomorrow,
-            _ => DefaultDue::Today,
+            _ => DefaultDue::None,
         }
     }
 }
@@ -150,6 +150,51 @@ impl FloatScope {
     }
 }
 
+/// 今日列表排序方式：手动（默认）/ 按来源创建时间新→旧 / 旧→新。
+///
+/// 按时间排序只是「换一种看法的投影」，不动 `tasks.sort`；切回手动时由 GUI 把当前
+/// 展示顺序整段写回 `task.reorder`，所以「取消排序」不会跳回老顺序。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SortMode {
+    #[default]
+    Manual,
+    CreatedDesc,
+    CreatedAsc,
+}
+
+impl SortMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SortMode::Manual => "manual",
+            SortMode::CreatedDesc => "created_desc",
+            SortMode::CreatedAsc => "created_asc",
+        }
+    }
+
+    /// 未知取值回落默认（手动）。
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "created_desc" => SortMode::CreatedDesc,
+            "created_asc" => SortMode::CreatedAsc,
+            _ => SortMode::Manual,
+        }
+    }
+
+    /// 中文短标签（排序 chips 共用）。
+    pub fn label(self) -> &'static str {
+        match self {
+            SortMode::Manual => "手动",
+            SortMode::CreatedDesc => "创建↓",
+            SortMode::CreatedAsc => "创建↑",
+        }
+    }
+
+    /// 是否按时间排序（此时列表不可拖拽，避免和手动序打架）。
+    pub fn by_time(self) -> bool {
+        self != SortMode::Manual
+    }
+}
+
 /// 本地 GUI 偏好。字段语义见各字段注释。
 ///
 /// 只派生 `PartialEq`（不派生 `Eq`）：悬浮窗尺寸是 `f32`，逐帧比较无需全序。
@@ -159,9 +204,10 @@ pub struct GuiSettings {
     pub theme: ThemeChoice,
     /// 新任务默认优先级 "P0".."P3"；`None` = 不设。
     pub default_priority: Option<String>,
-    /// 新任务默认截止。
+    /// 新任务默认截止（默认不设：手输回车即建，不逼用户选日期）。
     pub default_due: DefaultDue,
     /// 新任务默认分组（分组名）；`None` = 不设。
+    /// 已废弃：新建弹窗移除后没有入口，保留解析只为兼容旧 gui.json（不再写回界面）。
     pub default_group: Option<String>,
     /// 是否显示悬浮窗。
     pub float_enabled: bool,
@@ -175,6 +221,12 @@ pub struct GuiSettings {
     pub float_scope: FloatScope,
     /// 来源 id → 图标名覆盖（icon 名取自 `cpui::IconName`；空表 = 用内置映射）。
     pub source_icons: BTreeMap<String, String>,
+    /// 来源 id → 分诊转待办时是否带「今日」截止（默认不带；只影响 GUI 分诊，不改服务端配置）。
+    pub triage_today: BTreeMap<String, bool>,
+    /// 来源 id → 新消息是否直接进待办（跳过待分诊；默认禅道系开、其余关）。
+    pub auto_todo: BTreeMap<String, bool>,
+    /// 今日列表排序方式（手动 / 来源创建时间升降序）。
+    pub sort_mode: SortMode,
     /// Dock 角标是否显示未完成数。
     pub dock_badge: bool,
 }
@@ -184,7 +236,7 @@ impl Default for GuiSettings {
         GuiSettings {
             theme: ThemeChoice::System,
             default_priority: None,
-            default_due: DefaultDue::Today,
+            default_due: DefaultDue::None,
             default_group: None,
             float_enabled: true,
             float_mode: FloatMode::Card,
@@ -192,6 +244,9 @@ impl Default for GuiSettings {
             float_height: None,
             float_scope: FloatScope::All,
             source_icons: BTreeMap::new(),
+            triage_today: BTreeMap::new(),
+            auto_todo: BTreeMap::new(),
+            sort_mode: SortMode::Manual,
             dock_badge: true,
         }
     }
@@ -248,7 +303,10 @@ impl GuiSettings {
             "float_width": self.float_width,
             "float_height": self.float_height,
             "float_scope": self.float_scope.as_str(),
+            "sort_mode": self.sort_mode.as_str(),
             "source_icons": self.source_icons,
+            "triage_today": self.triage_today,
+            "auto_todo": self.auto_todo,
             "dock_badge": self.dock_badge,
         })
     }
@@ -276,7 +334,10 @@ impl GuiSettings {
             ),
             float_scope: parse_enum(map, "float_scope", FloatScope::parse)
                 .unwrap_or(default.float_scope),
+            sort_mode: parse_enum(map, "sort_mode", SortMode::parse).unwrap_or(default.sort_mode),
             source_icons: parse_source_icons(map.get("source_icons")),
+            triage_today: parse_triage_today(map.get("triage_today")),
+            auto_todo: parse_auto_todo(map.get("auto_todo")),
             dock_badge: parse_bool(map, "dock_badge").unwrap_or(default.dock_badge),
         }
     }
@@ -293,6 +354,38 @@ impl GuiSettings {
         }
         if let Some(height) = clamp_dimension(height, FLOAT_MIN_HEIGHT, FLOAT_MAX_HEIGHT) {
             self.float_height = Some(height);
+        }
+    }
+
+    /// 新消息是否直接进待办：显式配置优先；没配过时禅道系（source 含 zentao）默认开。
+    pub fn auto_todo_for(&self, source_id: Option<&str>) -> bool {
+        let Some(id) = source_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        self.auto_todo
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| id.to_ascii_lowercase().contains("zentao"))
+    }
+
+    /// 分诊转待办时该来源是否带今日截止（未配置 = 不带，符合「来源任务默认不设截止」）。
+    pub fn triage_today_for(&self, source_id: Option<&str>) -> bool {
+        source_id
+            .and_then(|id| self.triage_today.get(id.trim()))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// 设置某来源的分诊截止偏好；`false` 时删键（保持 gui.json 干净）。
+    pub fn set_triage_today(&mut self, source_id: &str, enabled: bool) {
+        let source_id = source_id.trim();
+        if source_id.is_empty() {
+            return;
+        }
+        if enabled {
+            self.triage_today.insert(source_id.to_owned(), true);
+        } else {
+            self.triage_today.remove(source_id);
         }
     }
 
@@ -369,6 +462,33 @@ fn parse_group(value: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+/// 分诊截止偏好表：只收「非空来源 id → bool」，其余键值忽略。
+fn parse_triage_today(value: Option<&Value>) -> BTreeMap<String, bool> {
+    let Some(map) = value.and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    map.iter()
+        .filter_map(|(source, enabled)| {
+            let source = source.trim();
+            let enabled = enabled.as_bool()?;
+            (!source.is_empty() && enabled).then(|| (source.to_owned(), true))
+        })
+        .collect()
+}
+
+/// 「新消息直接进待办」：真/假都要留（假是用户对禅道显式关掉，不能被默认值盖回去）。
+fn parse_auto_todo(value: Option<&Value>) -> BTreeMap<String, bool> {
+    let Some(map) = value.and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    map.iter()
+        .filter_map(|(source, enabled)| {
+            let source = source.trim();
+            (!source.is_empty()).then(|| (source.to_owned(), enabled.as_bool().unwrap_or(false)))
+        })
+        .collect()
+}
+
 /// 来源图标覆盖表：只收「非空字符串 → 非空字符串」，其余键值忽略（损坏文件不整表丢）。
 fn parse_source_icons(value: Option<&Value>) -> BTreeMap<String, String> {
     let Some(map) = value.and_then(Value::as_object) else {
@@ -405,7 +525,7 @@ mod tests {
         let settings = GuiSettings::default();
         assert_eq!(settings.theme, ThemeChoice::System);
         assert_eq!(settings.default_priority, None);
-        assert_eq!(settings.default_due, DefaultDue::Today);
+        assert_eq!(settings.default_due, DefaultDue::None);
         assert_eq!(settings.default_group, None);
         assert!(settings.float_enabled);
         assert_eq!(settings.float_mode, FloatMode::Card);
@@ -442,7 +562,11 @@ mod tests {
             FloatScope::All,
             "未知取值回落 All"
         );
-        assert_eq!(DefaultDue::parse("下周"), DefaultDue::Today);
+        assert_eq!(
+            DefaultDue::parse("下周"),
+            DefaultDue::None,
+            "未知取值回落不设截止"
+        );
         assert_eq!(FloatMode::parse(""), FloatMode::Card);
     }
 
@@ -452,7 +576,7 @@ mod tests {
         assert_eq!(value["version"], VERSION);
         assert_eq!(value["theme"], "system");
         assert_eq!(value["default_priority"], Value::Null);
-        assert_eq!(value["default_due"], "today");
+        assert_eq!(value["default_due"], "none");
         assert_eq!(value["default_group"], Value::Null);
         assert_eq!(value["float_enabled"], true);
         assert_eq!(value["float_mode"], "card");
@@ -460,6 +584,7 @@ mod tests {
         assert_eq!(value["float_height"], Value::Null);
         assert_eq!(value["float_scope"], "all");
         assert_eq!(value["source_icons"], json!({}));
+        assert_eq!(value["triage_today"], json!({}));
         assert_eq!(value["dock_badge"], true);
     }
 
@@ -476,9 +601,77 @@ mod tests {
             float_height: Some(260.0),
             float_scope: FloatScope::Work,
             source_icons: BTreeMap::from([("zentao:main".to_owned(), "Bug".to_owned())]),
+            triage_today: BTreeMap::from([("zentao:main".to_owned(), true)]),
+            auto_todo: BTreeMap::from([("zentao:main".to_owned(), true)]),
+            sort_mode: SortMode::CreatedDesc,
             dock_badge: false,
         };
         assert_eq!(GuiSettings::from_json(&settings.to_json()), settings);
+    }
+
+    #[test]
+    fn sort_mode_parses_and_round_trips() {
+        assert_eq!(SortMode::parse("manual"), SortMode::Manual);
+        assert_eq!(SortMode::parse("created_desc"), SortMode::CreatedDesc);
+        assert_eq!(SortMode::parse(" Created_Asc "), SortMode::CreatedAsc);
+        assert_eq!(SortMode::parse("nope"), SortMode::Manual);
+        assert_eq!(SortMode::CreatedDesc.label(), "创建↓");
+        assert!(!SortMode::Manual.by_time());
+        assert!(SortMode::CreatedAsc.by_time());
+        let settings = GuiSettings {
+            sort_mode: SortMode::CreatedAsc,
+            ..GuiSettings::default()
+        };
+        assert_eq!(
+            GuiSettings::from_json(&settings.to_json()).sort_mode,
+            SortMode::CreatedAsc
+        );
+        // 旧 gui.json 没有 sort_mode：回落手动，不报错。
+        assert_eq!(
+            GuiSettings::from_json(&serde_json::json!({ "theme": "dark" })).sort_mode,
+            SortMode::Manual
+        );
+    }
+
+    #[test]
+    fn auto_todo_defaults_on_for_zentao_and_respects_explicit_off() {
+        let mut settings = GuiSettings::default();
+        // 用户要求：禅道新消息尽量直接进待办，没配过时默认开。
+        assert!(settings.auto_todo_for(Some("zentao:mine")));
+        assert!(!settings.auto_todo_for(Some("gitlab:web")));
+        assert!(!settings.auto_todo_for(None));
+        // 显式关掉禅道：键存在就按用户说的来，不能被默认值盖回去。
+        settings.auto_todo.insert("zentao:mine".to_owned(), false);
+        assert!(!settings.auto_todo_for(Some("zentao:mine")));
+        let parsed = GuiSettings::from_json(&settings.to_json());
+        assert!(!parsed.auto_todo_for(Some("zentao:mine")));
+        // 非布尔值按「关」处理，不整表丢。
+        let parsed = GuiSettings::from_json(
+            &serde_json::json!({ "auto_todo": { "zentao:mine": "x", "gitlab": true } }),
+        );
+        assert!(!parsed.auto_todo_for(Some("zentao:mine")));
+        assert!(parsed.auto_todo_for(Some("gitlab")));
+    }
+
+    #[test]
+    fn triage_today_defaults_to_no_due_and_trims_id() {
+        let mut settings = GuiSettings::default();
+        assert!(
+            !settings.triage_today_for(Some("zentao:main")),
+            "数据源来的待办默认不带截止"
+        );
+        assert!(!settings.triage_today_for(None), "手记/未知来源也不带");
+
+        settings.set_triage_today("  zentao:main  ", true);
+        assert!(settings.triage_today_for(Some("zentao:main")));
+        assert_eq!(settings.triage_today.len(), 1, "按 trim 后的 id 存一份");
+
+        settings.set_triage_today("zentao:main", false);
+        assert!(!settings.triage_today_for(Some("zentao:main")));
+        assert!(settings.triage_today.is_empty(), "关掉时删键，不写 false");
+
+        settings.set_triage_today("   ", true);
+        assert!(settings.triage_today.is_empty(), "空 id 不落盘");
     }
 
     #[test]
@@ -486,7 +679,7 @@ mod tests {
         let parsed = GuiSettings::from_json(&json!({"theme": "light"}));
         assert_eq!(parsed.theme, ThemeChoice::Light);
         assert_eq!(parsed.default_priority, None);
-        assert_eq!(parsed.default_due, DefaultDue::Today);
+        assert_eq!(parsed.default_due, DefaultDue::None);
         assert!(parsed.float_enabled);
         assert_eq!(parsed.float_mode, FloatMode::Card);
         assert_eq!(parsed.float_size(), None);
@@ -609,6 +802,7 @@ mod tests {
             url: None,
             description: None,
             sort: None,
+            ext: serde_json::json!({}),
         };
         assert!(FloatScope::All.accepts(&task));
         assert!(FloatScope::Personal.accepts(&task), "无分组 = 个人");
@@ -693,6 +887,9 @@ mod tests {
             float_height: Some(248.5),
             float_scope: FloatScope::Personal,
             source_icons: BTreeMap::from([("gitlab:main".to_owned(), "GitBranch".to_owned())]),
+            triage_today: BTreeMap::from([("zentao:main".to_owned(), true)]),
+            auto_todo: BTreeMap::from([("zentao:main".to_owned(), true)]),
+            sort_mode: SortMode::CreatedDesc,
             dock_badge: false,
         };
         settings.save_to(&path).expect("save");

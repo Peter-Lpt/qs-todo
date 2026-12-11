@@ -304,12 +304,16 @@ pub enum TriageChoice {
     ValidTodo {
         title: String,
         priority: Option<String>,
+        /// 截止时间由 app 层按「数据源偏好」决定（`None` = 不带截止，只有 app 填得出来）。
+        due_at: Option<String>,
         /// 来源（如 `zentao_bugs:mine`）；手动新建时为空。
         source_id: Option<String>,
         /// 来源内的编号（禅道 bugID / GitLab iid），转出的待办显示 `#编号`。
         external_id: Option<String>,
         /// 原文链接，浏览器可直接打开。
         url: Option<String>,
+        /// 来源扩展位（如禅道 openedDate）；转出的待办把它落成 `ext`，排序/显示要用。
+        ext: Option<serde_json::Value>,
     },
     ValidDispatch {
         title: String,
@@ -628,9 +632,12 @@ pub fn triage_actions(
                 choice: TriageChoice::ValidTodo {
                     title: item.title.clone(),
                     priority: triage_priority(item.priority.as_deref()),
+                    due_at: None,
                     source_id: Some(item.source.clone()),
                     external_id: item.external_id.clone(),
                     url: item.url.clone(),
+                    // 来源原始时间（禅道 openedDate）随分诊带下去，转出的待办据此显示/排序。
+                    ext: crate::app::task_ext_from_inbox(item),
                 },
             });
         }
@@ -681,7 +688,7 @@ pub fn triage_actions(
             .button("转今日")
             .small()
             .primary()
-            .tooltip("快捷键 2：直接生成今日待办（今天 18:00 到期）")
+            .tooltip("快捷键 2：直接生成待办（截止按数据源偏好，默认不带）")
             .clicked()
         {
             intents.push(ChainIntent::Triage {
@@ -689,9 +696,12 @@ pub fn triage_actions(
                 choice: TriageChoice::ValidTodo {
                     title: item.title.clone(),
                     priority: triage_priority(item.priority.as_deref()),
+                    due_at: None,
                     source_id: Some(item.source.clone()),
                     external_id: item.external_id.clone(),
                     url: item.url.clone(),
+                    // 来源原始时间（禅道 openedDate）随分诊带下去，转出的待办据此显示/排序。
+                    ext: crate::app::task_ext_from_inbox(item),
                 },
             });
         }
@@ -777,7 +787,7 @@ pub fn triage_actions(
 }
 
 /// 源里的优先级（禅道 1..4 / GitLab 无）映射到 P 级；未知返回 `None`。
-fn triage_priority(raw: Option<&str>) -> Option<String> {
+pub(crate) fn triage_priority(raw: Option<&str>) -> Option<String> {
     match raw? {
         "1" => Some("P0".to_owned()),
         "2" => Some("P1".to_owned()),
@@ -1050,26 +1060,26 @@ pub fn logs_page(ui: &mut Ui<'_>, state: &mut TriggerState) -> Vec<ChainIntent> 
                                                 theme::purple_bg(),
                                             );
                                         });
-                                        ui_kit::kv_row(
+                                        ui_kit::kv_row_flush(
                                             ui,
                                             "时间",
                                             &log.at.as_deref().map(clock).unwrap_or_default(),
                                             true,
                                         );
-                                        ui_kit::kv_row(
+                                        ui_kit::kv_row_flush(
                                             ui,
                                             "trace",
                                             log.trace_id.as_deref().unwrap_or("—"),
                                             false,
                                         );
                                         if let Some(trigger_id) = &log.trigger_id {
-                                            ui_kit::kv_row(ui, "触发器", trigger_id, false);
+                                            ui_kit::kv_row_flush(ui, "触发器", trigger_id, false);
                                         }
                                         if let Some(execution_id) = &log.execution_id {
-                                            ui_kit::kv_row(ui, "执行", execution_id, false);
+                                            ui_kit::kv_row_flush(ui, "执行", execution_id, false);
                                         }
                                         if let Some(batch_id) = &log.batch_id {
-                                            ui_kit::kv_row(ui, "批次", batch_id, false);
+                                            ui_kit::kv_row_flush(ui, "批次", batch_id, false);
                                         }
                                         ui.text("payload")
                                             .text_size(11.0)
@@ -1687,6 +1697,7 @@ mod tests {
                 status: "triaged".to_owned(),
                 received_at: None,
                 url: None,
+                ext: serde_json::json!({}),
             },
             InboxItem {
                 id: "b".to_owned(),
@@ -1699,6 +1710,7 @@ mod tests {
                 status: "new".to_owned(),
                 received_at: None,
                 url: None,
+                ext: serde_json::json!({}),
             },
         ];
         assert_eq!(first_untriaged(&items).as_deref(), Some("b"));

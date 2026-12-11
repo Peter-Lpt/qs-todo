@@ -20,6 +20,59 @@ pub struct Snapshot {
     pub stats: Value,
 }
 
+/// 回收站快照（ADR-0018）：软删任务 + 删除时间，30 天后由 serve 自动清空。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrashSnapshot {
+    pub items: Vec<TrashItem>,
+    pub total: usize,
+    pub as_of: String,
+}
+
+impl TrashSnapshot {
+    fn from_json(body: &Value) -> Self {
+        let items: Vec<TrashItem> = body["items"]
+            .as_array()
+            .map(|rows| rows.iter().map(TrashItem::from_json).collect())
+            .unwrap_or_default();
+        Self {
+            total: body["page"]["total"].as_u64().unwrap_or(items.len() as u64) as usize,
+            as_of: body["as_of"].as_str().unwrap_or("").to_owned(),
+            items,
+        }
+    }
+}
+
+/// 回收站一行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashItem {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub deleted_at: Option<String>,
+    pub tags: Vec<String>,
+    pub source_id: Option<String>,
+}
+
+impl TrashItem {
+    fn from_json(row: &Value) -> Self {
+        Self {
+            id: row["id"].as_str().unwrap_or_default().to_owned(),
+            title: row["title"].as_str().unwrap_or_default().to_owned(),
+            status: row["status"].as_str().unwrap_or("todo").to_owned(),
+            deleted_at: row["deleted_at"].as_str().map(str::to_owned),
+            tags: row["tags"]
+                .as_array()
+                .map(|tags| {
+                    tags.iter()
+                        .filter_map(|tag| tag.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            source_id: row["source_id"].as_str().map(str::to_owned),
+        }
+    }
+}
+
 /// 列表里的单个任务（只保留 UI 需要的字段）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskItem {
@@ -43,10 +96,12 @@ pub struct TaskItem {
     pub description: Option<String>,
     /// 手动排序权重（越小越靠前；`order=manual` 视图按它排）。
     pub sort: Option<i64>,
+    /// 扩展位（ADR-0008）：来源元数据（如禅道 bug 的 openedDate）；非对象/缺省为 `{}`。
+    pub ext: Value,
 }
 
 /// 任务视图请求的字段集：显式列全，后端默认字段集变化时来源信息也不会丢。
-const TASK_FIELDS: &str = "id,rev,title,status,priority,due_at,group_id,updated_at,executing,tags,source_id,external_id,url,description,sort";
+const TASK_FIELDS: &str = "id,rev,title,status,priority,due_at,group_id,updated_at,executing,tags,source_id,external_id,url,description,sort,ext";
 
 /// `/v1/integrations` 的内置集成模板（新建集成走模板，不再手填 JSON）。
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +113,33 @@ pub struct IntegrationTemplate {
     pub push_only: bool,
     pub schema: Value,
     pub defaults: Value,
+}
+
+/// `/v1/integrations` 的目录：内置模板 + 集成通用配置的 schema/默认值（ADR-0020）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IntegrationsCatalog {
+    pub items: Vec<IntegrationTemplate>,
+    /// 通用配置的 schema（GUI「集成通用配置」区按它渲染）。
+    pub common_schema: Value,
+    /// 通用配置默认值（只含显式写了 default 的键）。
+    pub common_defaults: Value,
+}
+
+impl IntegrationsCatalog {
+    fn from_json(body: &Value) -> IntegrationsCatalog {
+        IntegrationsCatalog {
+            items: body["items"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(IntegrationTemplate::from_json)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            common_schema: body["common_schema"].clone(),
+            common_defaults: body["common_defaults"].clone(),
+        }
+    }
 }
 
 impl IntegrationTemplate {
@@ -118,11 +200,22 @@ pub struct SourceTest {
     pub error: Option<String>,
 }
 
-/// serve 侧行为设置（`GET/PATCH /v1/settings`）：当前只有自动拉取间隔。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// serve 侧行为设置（`GET/PATCH /v1/settings`）：自动拉取间隔 + 集成通用配置。
+#[derive(Debug, Clone, PartialEq)]
 pub struct ServeSettings {
     /// 后台轮询间隔秒数；0 = 关闭。
     pub poll_interval_seconds: i64,
+    /// 集成通用配置（`integrations.common` 的镜像；PATCH 时按键合并）。
+    pub integration_common: Value,
+}
+
+impl Default for ServeSettings {
+    fn default() -> Self {
+        Self {
+            poll_interval_seconds: 0,
+            integration_common: serde_json::json!({}),
+        }
+    }
 }
 
 impl ServeSettings {
@@ -147,8 +240,18 @@ impl ServeSettings {
                 "poll_interval_seconds must be >= 0, got {seconds}"
             )));
         }
+        let integration_common = match body.get("integration_common") {
+            None | Some(Value::Null) => serde_json::json!({}),
+            Some(value) if value.is_object() => value.clone(),
+            Some(value) => {
+                return Err(ClientError::Protocol(format!(
+                    "integration_common must be an object, got {value}"
+                )));
+            }
+        };
         Ok(ServeSettings {
             poll_interval_seconds: seconds,
+            integration_common,
         })
     }
 }
@@ -181,6 +284,7 @@ impl Snapshot {
                             url: non_empty_str(row.get("url")),
                             description: non_empty_str(row.get("description")),
                             sort: parse_sort(row.get("sort")),
+                            ext: parse_ext(row.get("ext")),
                         })
                     })
                     .collect()
@@ -238,6 +342,8 @@ pub struct InboxItem {
     pub status: String,
     pub received_at: Option<String>,
     pub url: Option<String>,
+    /// 扩展位（ADR-0008）：来源原始元数据（如禅道 openedDate）；非对象/缺省为 `{}`。
+    pub ext: Value,
 }
 
 /// 收件箱快照。
@@ -317,6 +423,7 @@ impl InboxSnapshot {
                             status: row["status"].as_str().unwrap_or("new").to_owned(),
                             received_at: row["received_at"].as_str().map(str::to_owned),
                             url: row["url"].as_str().map(str::to_owned),
+                            ext: parse_ext(row.get("ext")),
                         })
                     })
                     .collect()
@@ -566,6 +673,14 @@ fn parse_sort(value: Option<&Value>) -> Option<i64> {
     }
 }
 
+/// ext 容错：契约里是对象；缺省/非对象（含旧 serve 没这个字段）按 `{}`，不报错。
+fn parse_ext(value: Option<&Value>) -> Value {
+    value
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
 fn parse_tags(value: Option<&Value>) -> Vec<String> {
     let mut tags = Vec::new();
     match value {
@@ -740,6 +855,18 @@ impl GuiClient {
         self.command("task.restore", serde_json::json!({ "id": id }))
     }
 
+    /// 回收站：已软删的任务（保留 30 天，ADR-0018）。
+    pub fn trash(&self) -> Result<TrashSnapshot, ClientError> {
+        let body =
+            self.get("/v1/views/trash?limit=200&fields=id,title,status,tags,deleted_at,source_id")?;
+        Ok(TrashSnapshot::from_json(&body))
+    }
+
+    /// 彻底删除（不可恢复）：只对回收站里的任务有效。
+    pub fn purge_task(&self, id: &str) -> Result<Value, ClientError> {
+        self.command("task.purge", serde_json::json!({ "id": id }))
+    }
+
     /// 新增任务。
     pub fn add(&self, title: &str) -> Result<Value, ClientError> {
         self.command("task.add", serde_json::json!({ "title": title }))
@@ -769,7 +896,60 @@ impl GuiClient {
         external_id: Option<&str>,
         url: Option<&str>,
     ) -> Result<Value, ClientError> {
-        let args = task_add_args(title, due_at, priority, tags, source_id, external_id, url);
+        self.add_task_raw(
+            title,
+            due_at,
+            priority,
+            tags,
+            source_id,
+            external_id,
+            url,
+            None,
+        )
+    }
+
+    /// 建任务并带 ext（来源元数据）；`ext` 为 `None` 时与 `add_task_full` 等价。
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_task_full_ext(
+        &self,
+        title: &str,
+        due_at: Option<&str>,
+        priority: Option<&str>,
+        tags: &[String],
+        source_id: Option<&str>,
+        external_id: Option<&str>,
+        url: Option<&str>,
+        ext: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        self.add_task_raw(
+            title,
+            due_at,
+            priority,
+            tags,
+            source_id,
+            external_id,
+            url,
+            ext,
+        )
+    }
+
+    /// `task.add` 的共同实现：args 组装一致，只有 ext 可选追加。
+    #[allow(clippy::too_many_arguments)]
+    fn add_task_raw(
+        &self,
+        title: &str,
+        due_at: Option<&str>,
+        priority: Option<&str>,
+        tags: &[String],
+        source_id: Option<&str>,
+        external_id: Option<&str>,
+        url: Option<&str>,
+        ext: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        let mut args = task_add_args(title, due_at, priority, tags, source_id, external_id, url);
+        if let Some(ext) = ext {
+            args["ext"] = ext.clone();
+        }
         self.command("task.add", args)
     }
 
@@ -905,6 +1085,7 @@ impl GuiClient {
         let url = format!("{}{}", self.base, path);
         let mut request = match method {
             "PATCH" => self.http().patch(&url),
+            "DELETE" => self.http().delete(&url),
             _ => self.http().post(&url),
         }
         .json(&body);
@@ -924,7 +1105,7 @@ impl GuiClient {
     }
 
     /// 内置集成模板目录（`GET /v1/integrations`）。
-    pub fn integrations(&self) -> Result<Vec<IntegrationTemplate>, ClientError> {
+    pub fn integrations(&self) -> Result<IntegrationsCatalog, ClientError> {
         let body = self.get_json("/v1/integrations")?;
         if body["version"].as_str() != Some("qs.integrations.v1") {
             return Err(ClientError::Protocol(format!(
@@ -932,14 +1113,7 @@ impl GuiClient {
                 body["version"]
             )));
         }
-        Ok(body["items"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(IntegrationTemplate::from_json)
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(IntegrationsCatalog::from_json(&body))
     }
 
     /// 手动拉取一次（`POST /v1/sources/{id}/poll`；推送型返回 404 由调用方兜底）。
@@ -993,6 +1167,22 @@ impl GuiClient {
             .ok_or_else(|| ClientError::Protocol("missing item in update response".to_owned()))
     }
 
+    /// 删除集成（注册表 + 游标 + 凭据文件一起清）。
+    pub fn delete_source(&self, id: &str) -> Result<(), ClientError> {
+        let body = self.post_json(
+            "DELETE",
+            &format!("/v1/sources/{id}"),
+            serde_json::json!({}),
+        )?;
+        if body["deleted"].as_bool() != Some(true) {
+            return Err(ClientError::Protocol(format!(
+                "expect deleted=true, got {}",
+                body["deleted"]
+            )));
+        }
+        Ok(())
+    }
+
     /// 启停集成。
     pub fn set_source_enabled(&self, id: &str, enabled: bool) -> Result<SourceItem, ClientError> {
         let verb = if enabled { "enable" } else { "disable" };
@@ -1039,6 +1229,16 @@ impl GuiClient {
             "PATCH",
             "/v1/settings",
             serde_json::json!({ "poll_interval_seconds": poll_interval_seconds }),
+        )?;
+        ServeSettings::from_json(&body)
+    }
+
+    /// 改集成通用配置（`PATCH /v1/settings` 的 `integration_common`；`null` 删除该键）。
+    pub fn update_common_settings(&self, patch: Value) -> Result<ServeSettings, ClientError> {
+        let body = self.post_json(
+            "PATCH",
+            "/v1/settings",
+            serde_json::json!({ "integration_common": patch }),
         )?;
         ServeSettings::from_json(&body)
     }
@@ -1226,6 +1426,50 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_parses_ext_object_and_tolerates_garbage() {
+        let body = view(json!([
+            {"id": "t1", "title": "带 ext", "ext": {"openedDate": "2026-01-02T03:04:05Z"}},
+            {"id": "t2", "title": "旧 serve 没字段"},
+            {"id": "t3", "title": "非对象", "ext": "不是对象"},
+            {"id": "t4", "title": "null", "ext": null}
+        ]));
+        let snapshot = Snapshot::from_json(&body).expect("parse");
+        assert_eq!(
+            snapshot.items[0].ext,
+            json!({"openedDate": "2026-01-02T03:04:05Z"})
+        );
+        assert_eq!(snapshot.items[1].ext, json!({}), "缺省按空对象");
+        assert_eq!(snapshot.items[2].ext, json!({}), "非对象按空对象");
+        assert_eq!(snapshot.items[3].ext, json!({}), "null 按空对象");
+    }
+
+    #[test]
+    fn inbox_parses_ext_object_and_tolerates_garbage() {
+        let body = json!({
+            "version": "qs.view.v1",
+            "view": "inbox",
+            "rev": 3,
+            "as_of": "2026-12-09T09:00:00Z",
+            "items": [
+                {"id": "i1", "source": "zentao:main", "kind": "bug", "title": "带 ext",
+                 "status": "new", "ext": {"openedDate": "2026-01-02T03:04:05Z"}},
+                {"id": "i2", "source": "zentao:main", "kind": "bug", "title": "旧 serve",
+                 "status": "new"},
+                {"id": "i3", "source": "zentao:main", "kind": "bug", "title": "非对象",
+                 "status": "new", "ext": ["不是", "对象"]}
+            ],
+            "page": {"total": 3}
+        });
+        let snapshot = InboxSnapshot::from_json(&body).expect("parse");
+        assert_eq!(
+            snapshot.items[0].ext,
+            json!({"openedDate": "2026-01-02T03:04:05Z"})
+        );
+        assert_eq!(snapshot.items[1].ext, json!({}), "缺省按空对象");
+        assert_eq!(snapshot.items[2].ext, json!({}), "非对象按空对象");
+    }
+
+    #[test]
     fn snapshot_queries_degrade_to_old_servers() {
         let fields = TASK_FIELDS.replace(',', "%2C");
         let newest = format!("/v1/views/tasks?limit=100&order=manual&fields={fields}");
@@ -1247,6 +1491,8 @@ mod tests {
             "sort",
             "executing",
             "due_at",
+            // 来源元数据：ext 也要显式列全，否则任务行拿不到 openedDate。
+            "ext",
         ] {
             assert!(TASK_FIELDS.split(',').any(|name| name == field), "{field}");
         }

@@ -87,10 +87,9 @@ bash scripts/ui-audit.sh          # 多场景截图 + OCR 断言（产物在 tar
 | 文档 | 内容 |
 |---|---|
 | [`docs/contract/I1-I8.md`](docs/contract/I1-I8.md) | 不可逆决策 I1–I11：行契约、批次、事件、投影、双库、进程边界、版本、ext、集成、执行会话、agent 接入 |
-| [`docs/adr/`](docs/adr/README.md) | 17 份 ADR：每个决策的背景、备选与否决理由、可测试的不变量 |
+| [`docs/adr/`](docs/adr/README.md) | 20 份 ADR：每个决策的背景、备选与否决理由、可测试的不变量 |
 | [`contracts/README.md`](contracts/README.md) | fixture 格式约定；`contracts/v1/` 是并行开发的唯一接口真相 |
 | [`docs/STATUS.md`](docs/STATUS.md) | 项目状态：已具备的能力、如何验证、下一步与已知限制 |
-| [`docs/research/`](docs/research/2026-12-09-todo-apps-gap-analysis.md) | 竞品矩阵与差距分析、图片 / 附件 MVP 技术评估 |
 | [`agent/README.md`](agent/README.md) | agent 接入的安装、卸载与调试 |
 
 ## 开发约定

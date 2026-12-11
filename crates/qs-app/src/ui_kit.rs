@@ -111,7 +111,8 @@ pub fn chip(ui: &mut Ui<'_>, text: &str, fg: Color, bg: Color) {
             .items_center(),
     )
     .children(|ui| {
-        ui.text(text).text_size(10.5).text_color(fg);
+        // 窄窗里 chip 可能被挤到很小，单行截断，别让「拉取」竖着排。
+        ui.text(text).text_size(10.5).text_color(fg).truncate();
     });
 }
 
@@ -180,7 +181,7 @@ pub fn stat_row(ui: &mut Ui<'_>, color: Color, label: &str, value: &str) {
         Style::row()
             .w_fill()
             .h(26.0)
-            .px(18.0)
+            .px(16.0)
             .gap(8.0)
             .items_center(),
     )
@@ -197,6 +198,15 @@ pub fn stat_row(ui: &mut Ui<'_>, color: Color, label: &str, value: &str) {
 
 /// 「标签 → 值」行（设计 `.kv`），`first=false` 时画上边发丝线。
 pub fn kv_row(ui: &mut Ui<'_>, key: &str, value: &str, first: bool) {
+    kv_row_padded(ui, key, value, first, 16.0);
+}
+
+/// 已自带左右内边距的容器（详情面板）里用这个版本，避免 16px 双重缩进。
+pub fn kv_row_flush(ui: &mut Ui<'_>, key: &str, value: &str, first: bool) {
+    kv_row_padded(ui, key, value, first, 0.0);
+}
+
+fn kv_row_padded(ui: &mut Ui<'_>, key: &str, value: &str, first: bool, pad: f32) {
     ui.column().w_fill().children(|ui| {
         if !first {
             hairline(ui);
@@ -205,12 +215,17 @@ pub fn kv_row(ui: &mut Ui<'_>, key: &str, value: &str, first: bool) {
             Style::row()
                 .w_fill()
                 .min_h(34.0)
-                .px(16.0)
+                .px(pad)
                 .gap(10.0)
                 .items_center(),
         )
         .children(|ui| {
-            ui.text(key).text_size(12.0).text_color(theme::text3());
+            // 标签列定宽：不定宽时 spacer 会把它压到只剩一个字，长值导致标签竖排换行。
+            ui.text(key)
+                .text_size(12.0)
+                .text_color(theme::text3())
+                .w(60.0)
+                .truncate();
             ui.spacer();
             ui.text(value)
                 .text_size(11.5)
@@ -238,7 +253,7 @@ pub fn stat_row_clickable(ui: &mut Ui<'_>, color: Color, label: &str, value: &st
         .row()
         .w_fill()
         .h(26.0)
-        .px(18.0)
+        .px(16.0)
         .gap(8.0)
         .items_center()
         .rounded(6.0)

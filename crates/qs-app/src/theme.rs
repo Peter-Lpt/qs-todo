@@ -199,12 +199,10 @@ pub fn float_bg() -> Color {
     }
 }
 
-/// 悬浮窗 header 底：窗口底之上亮一层，形成「拖拽条」。
-pub fn float_header() -> Color {
-    palette().surface
-}
-
 /// 悬浮窗任务行底（卡片层）。
+///
+/// 悬浮窗已去卡片化（ADR 后的 UI 迭代），生产代码不再用；留作暗色/亮色托盘与测试的对照色。
+#[allow(dead_code)]
 pub fn float_card() -> Color {
     palette().surface
 }
@@ -249,6 +247,10 @@ pub const TITLEBAR_MIN_H: f32 = 40.0;
 pub const PAD_X: f32 = 24.0;
 /// 右栏只在内容宽足够时出现（1120-200-48-296-22 ≈ 554 给主列）。
 pub const RAIL_MIN_WIDTH: f32 = 940.0;
+/// 主列与右栏之间的横向间距。
+pub const RAIL_GAP: f32 = 22.0;
+/// 同一列里相邻卡片 / 卡段的纵向间距。
+pub const SECTION_GAP: f32 = 18.0;
 
 /// 浅色主题：中性底、无阴影、单层卡片。
 pub fn light() -> Theme {
