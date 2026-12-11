@@ -25,3 +25,11 @@
 | [0018](0018-trash-and-retention.md) | 回收站与保留期（软删 / 恢复 / 彻底删除） | I1 |
 | [0019](0019-task-bundle.md) | 任务组（bundle）：一层父子 + 折叠组行 + 复用执行绑定 | I1 / I2 / I4 |
 | [0020](0020-project-config.md) | 项目级配置：`config/qs.config.json` + 集成通用配置（`x-common`） | I9 |
+| [0021](0021-datasource-plugin-model.md) | 数据源插件模型：kind = 插件，内置/第三方同一契约、多实例 | I9 |
+| [0022](0022-config-layers.md) | 配置三层：项目 / 机器（machine.json）/ 源实例，路径与凭据不进仓库 | I9 |
+| [0023](0023-plugin-extension.md) | 第三方插件：目录扫描、manifest 校验、进程隔离、GUI 发现 | I9 |
+| [0024](0024-upgrade-and-migration.md) | 升级与迁移：只加法、未知字段透传、写前备份、升级演练 | I9 |
+| [0025](0025-reconcile.md) | 状态回写/对账：external_links、规则化状态机、幂等 | I9 / G3 |
+| [0026](0026-rest-transport.md) | 统一 REST 适配层：分页/cursor/增量/限流；GitLab/GitHub 内置 | I9 |
+| [0027](0027-today-board-and-float-recent-done.md) | 今日页轻看板（4 格数字）+ 悬浮窗最近解决/标题手势/拖拽把手 | I1 / I7 |
+| [0028](0028-today-done-timeline.md) | 今日页完成时间线（今天/昨天/更早）+ 本地日界统计 + 超期降权 | I1 / I7 |

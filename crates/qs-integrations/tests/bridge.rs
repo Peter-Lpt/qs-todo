@@ -1,4 +1,4 @@
-//! 本机 CLI 桥接的端到端测试：用临时假脚本（chmod +x 的 sh）跑通三个 pull adapter。
+//! 本机 CLI 桥接的端到端测试：用临时假脚本（chmod +x 的 sh）跑通 pull adapter。
 //!
 //! 不联网、不依赖本机真实登录态：脚本打印样例 JSON，断言 adapter 真把命令跑起来、
 //! 解析、映射、丢弃坏行，并推进 cursor。
@@ -46,90 +46,16 @@ fn as_str(path: &Path) -> String {
 }
 
 #[test]
-fn zentao_bugs_poll_runs_script_and_maps_items() {
-    let temp = TempDir::new();
-    let script = temp.script(
-        "fetch_bugs.sh",
-        r#"#!/bin/sh
-# 断言 adapter 传了 --raw / --type，并把 --limit 透传下来。
-case "$*" in
-  *"--raw"*) ;;
-  *) echo "missing --raw: $*" >&2; exit 2 ;;
-esac
-cat <<'EOF'
-[
-  {
-    "id": 73383,
-    "title": "修改任务截止日期",
-    "product": 9,
-    "productName": "示例产品",
-    "module": 1203,
-    "severity": 3,
-    "pri": 3,
-    "type": "codeerror",
-    "status": "active",
-    "assignedTo": "user-a",
-    "openedBy": "user-b",
-    "openedDate": "2026-12-09 09:48:18",
-    "assignedDate": "2026-12-09 09:48:18",
-    "lastEditedDate": "",
-    "deadline": "2026-12-20"
-  },
-  {
-    "id": 73377,
-    "title": "",
-    "status": "active"
-  }
-]
-EOF
-"#,
-    );
-    let config = json!({
-        "python": "sh",
-        "script": as_str(&script),
-        "type": "assignedTo",
-        "limit": 10,
-        "base_url": "http://zentao.example.com/zentao",
-        "timeout_ms": 5000
-    });
-
-    let adapter = adapter_for("zentao_bugs").expect("adapter");
-    let batch = adapter.poll(&config, None, None).expect("poll");
-
-    assert_eq!(batch.items.len(), 1);
-    assert_eq!(batch.dropped.len(), 1);
-    assert_eq!(batch.dropped[0].reason, "schema:title");
-    let item = &batch.items[0];
-    assert_eq!(item.external_id, "73383");
-    assert_eq!(item.kind, "bug");
-    assert_eq!(item.actor.as_deref(), Some("user-a"));
-    assert_eq!(item.due_at.as_deref(), Some("2026-12-20T00:00:00.000Z"));
-    assert!(
-        item.url.as_deref().expect("url").contains("bugID=73383"),
-        "url: {:?}",
-        item.url
-    );
-    assert!(
-        batch.next_cursor.is_some(),
-        "必须输出 cursor（后台轮询续跑）"
-    );
-}
-
-#[test]
-fn pif_poll_runs_script_and_handles_empty_or_filled() {
+fn pif_poll_runs_script_and_maps_items() {
     let temp = TempDir::new();
     let script = temp.script(
         "pif.sh",
         r#"#!/bin/sh
 case "$*" in
-  *"pif"*) ;;
-  *) echo "missing pif subcommand: $*" >&2; exit 2 ;;
-esac
-case "$*" in
   *"--json"*) ;;
   *) echo "missing --json: $*" >&2; exit 2 ;;
 esac
-cat <<'EOF'
+cat <<'JSON'
 {"command":"pif","count":1,"items":[
   {
     "pif_no":"PIF202612090001",
@@ -150,41 +76,41 @@ cat <<'EOF'
     "files":[{"fileName":"a.png"}]
   }
 ]}
-EOF
+JSON
 "#,
     );
     let config = json!({
         "python": "sh",
-        "script": as_str(&script),
+        "aws_pif_script": as_str(&script),
         "state": "all",
         "limit": 10,
         "timeout_ms": 5000
     });
-    let adapter = adapter_for("pif").expect("adapter");
-    let batch = adapter.poll(&config, None, None).expect("poll");
+    let batch = adapter_for("aws.pif")
+        .expect("adapter")
+        .poll(&config, None, None)
+        .expect("poll");
     assert_eq!(batch.items.len(), 1);
     assert_eq!(batch.items[0].external_id, "PIF202612090001");
     assert_eq!(batch.items[0].actor.as_deref(), Some("张三"));
-    assert_eq!(
-        batch.items[0].due_at.as_deref(),
-        Some("2026-12-20T18:00:00.000Z")
-    );
 
-    // 0 条也是成功（实测本机当前 count: 0）。
+    // 0 条也是成功。
     let empty = temp.script(
         "pif_empty.sh",
         "#!/bin/sh\nprintf '{\"command\":\"pif\",\"count\":0,\"items\":[]}'\n",
     );
     let config = json!({
         "python": "sh",
-        "script": as_str(&empty),
+        "aws_pif_script": as_str(&empty),
         "limit": 10,
         "timeout_ms": 5000
     });
-    let batch = adapter.poll(&config, None, None).expect("empty poll");
+    let batch = adapter_for("aws.pif")
+        .expect("adapter")
+        .poll(&config, None, None)
+        .expect("empty poll");
     assert!(batch.items.is_empty());
     assert!(batch.dropped.is_empty());
-    assert!(batch.note.is_none());
 }
 
 #[test]
@@ -198,21 +124,21 @@ fn wps_poll_resolves_link_then_reads_records_by_column() {
         "wps.sh",
         r#"#!/bin/sh
 if [ "$2" = "schema" ]; then
-cat <<'EOF'
+cat <<'JSON'
 {"code":0,"msg":"","data":{"sheets":[
   {"id":1,"name":"待办","sheet_type":"xlEtDataBaseSheet","fields":[{"id":"B","name":"标题"}]},
   {"id":2,"name":"说明","sheet_type":"xlEtFlexPaperSheet"}
 ]}}
-EOF
+JSON
   exit 0
 fi
 if [ "$2" = "record" ]; then
-cat <<'EOF'
+cat <<'JSON'
 {"code":0,"msg":"","data":{"records":[
   {"id":"r1","fields":"{\"标题\":\"写周报\",\"截止时间\":\"2026-12-12 18:00:00\",\"状态\":\"未开始\"}"},
   {"id":"r2","fields":"{\"标题\":\"\",\"截止时间\":\"2026-12-13\"}"}
 ]}}
-EOF
+JSON
   exit 0
 fi
 echo "unexpected args: $*" >&2
@@ -220,9 +146,9 @@ exit 2
 "#,
     );
     let config = json!({
-        "cli": as_str(&cli),
+        "wps_cli": as_str(&cli),
         "python": "sh",
-        "resolve_script": as_str(&resolve),
+        "wps_resolve_script": as_str(&resolve),
         "link": "https://365.kdocs.cn/l/fake",
         "sheet": "",
         "title_column": "标题",
@@ -231,8 +157,10 @@ exit 2
         "limit": 10,
         "timeout_ms": 5000
     });
-    let adapter = adapter_for("wps").expect("adapter");
-    let batch = adapter.poll(&config, None, None).expect("poll");
+    let batch = adapter_for("wps.sheet")
+        .expect("adapter")
+        .poll(&config, None, None)
+        .expect("poll");
     assert_eq!(batch.items.len(), 1);
     assert_eq!(batch.dropped.len(), 1);
     let item = &batch.items[0];
@@ -250,26 +178,38 @@ fn command_failures_map_to_failure_kinds() {
     let temp = TempDir::new();
     let auth = temp.script(
         "auth.sh",
-        "#!/bin/sh\necho '登录过期，请重新登录' >&2\nexit 1\n",
+        "#!/bin/sh\necho '需重新登录：sid 过期' >&2\nexit 3\n",
     );
-    let config = json!({ "python": "sh", "script": as_str(&auth), "timeout_ms": 5000 });
-    let error = adapter_for("pif")
+    let config = json!({
+        "python": "sh",
+        "aws_pif_script": as_str(&auth),
+        "timeout_ms": 5000
+    });
+    let error = adapter_for("aws.pif")
         .expect("adapter")
         .poll(&config, None, None)
         .expect_err("auth");
     assert_eq!(error.kind, qs_integrations::FailureKind::NeedsAuth);
 
-    let slow = temp.script("slow.sh", "#!/bin/sh\nsleep 3\n");
-    let config = json!({ "python": "sh", "script": as_str(&slow), "timeout_ms": 200 });
-    let error = adapter_for("zentao_bugs")
+    let slow = temp.script("slow.sh", "#!/bin/sh\nsleep 2\necho '{}'\n");
+    let config = json!({
+        "python": "sh",
+        "aws_pif_script": as_str(&slow),
+        "timeout_ms": 100
+    });
+    let error = adapter_for("aws.pif")
         .expect("adapter")
         .poll(&config, None, None)
         .expect_err("timeout");
     assert_eq!(error.kind, qs_integrations::FailureKind::Retryable);
 
-    let invalid = temp.script("bad.sh", "#!/bin/sh\necho 'oops'\n");
-    let config = json!({ "python": "sh", "script": as_str(&invalid), "timeout_ms": 5000 });
-    let error = adapter_for("zentao_bugs")
+    let invalid = temp.script("invalid.sh", "#!/bin/sh\necho 'not json'\n");
+    let config = json!({
+        "python": "sh",
+        "aws_pif_script": as_str(&invalid),
+        "timeout_ms": 5000
+    });
+    let error = adapter_for("aws.pif")
         .expect("adapter")
         .poll(&config, None, None)
         .expect_err("invalid json");

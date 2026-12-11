@@ -20,7 +20,9 @@ use qs_api::views::{self, ViewSpec};
 use qs_api::{COMMAND_NAMES, VIEWS, command_registry, limits};
 use qs_core::error::{ErrorCode, QsError};
 use qs_core::{events as event_registry, ops as op_registry, time, version};
-use qs_integrations::{adapter_for, templates};
+use qs_integrations::Catalog;
+
+use crate::integrations as ints;
 use qs_store::StoreError;
 use qs_store::{
     chain as store_chain, events as store_events, ingest as store_ingest, mutation::Mutations,
@@ -287,6 +289,8 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/sources/{id}/disable", post(source_disable))
         .route("/v1/sources/{id}/test", post(source_test))
         .route("/v1/sources/{id}/poll", post(source_poll))
+        // 机器层（本机凭据/解释器路径，ADR-0023）：按源实例读写，不进项目配置。
+        .route("/v1/machine/{id}", get(machine_get).patch(machine_update))
         // 触发链 v1（ADR-0015）：列表走 qs.view.v1，写入走 qs.batch.v1。
         .route("/v1/triggers", get(triggers_list).post(trigger_create))
         .route(
@@ -603,33 +607,46 @@ async fn capabilities() -> Response {
     }))
 }
 
-/// 新建集成页的内置模板目录：只读、不读库，真实/契约模式同一响应。
-///
-/// `items` 按 `kind` 字典序；`push_only` 的模板只需展示名，不渲染凭据字段。
-async fn integrations_list() -> Response {
-    let common_schema = qs_integrations::config::common_schema();
-    let common_defaults = qs_integrations::config::common_defaults();
-    let items: Vec<Value> = templates()
-        .into_iter()
-        .map(|template| {
-            json!({
-                "kind": template.kind,
-                "name": template.name,
-                "description": template.description,
-                "push_only": template.push_only,
-                "schema": template.schema,
-                "defaults": template.defaults,
-            })
-        })
-        .collect();
+/// 新建集成页的插件目录：读插件注册表（内置 + `<data_dir>/plugins`），真实/契约模式同一响应。
+async fn integrations_list(State(state): State<Shared>) -> Response {
+    let data_dir = {
+        let guard = match lock_state(&state) {
+            Ok(guard) => guard,
+            Err(resp) => return resp,
+        };
+        data_dir_of(&guard)
+    };
+    let catalog = ints::catalog(&data_dir);
+    let (common_schema, common_defaults) = common_props(&catalog);
     json_ok(json!({
         "version": INTEGRATIONS_VERSION,
-        "items": items,
-        // 集成通用配置（ADR-0020）：GUI 的「通用配置」区用这份 schema 渲染，
-        // 单个源的 schema 里同名字段带 `x-common`，界面据此隐藏。
+        "items": ints::templates(&catalog),
+        // 集成通用配置（ADR-0020）：GUI 的「通用配置」区用这份 schema 渲染。
         "common_schema": common_schema,
         "common_defaults": common_defaults,
     }))
+}
+
+/// 所有插件 schema 里 `x-common` 字段的并集（GUI 通用配置区）。
+fn common_props(catalog: &Catalog) -> (Value, Value) {
+    let mut schema = json!({ "type": "object", "properties": {} });
+    let mut defaults = serde_json::Map::new();
+    for plugin in catalog.plugins() {
+        let plugin_schema = plugin.schema();
+        let Some(properties) = plugin_schema["properties"].as_object() else {
+            continue;
+        };
+        for (key, property) in properties {
+            if !property["x-common"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            schema["properties"][key] = property.clone();
+            if let Some(default) = property.get("default") {
+                defaults.insert(key.clone(), default.clone());
+            }
+        }
+    }
+    (schema, Value::Object(defaults))
 }
 
 // ---------- ③ 查 + ④ 渲 ----------
@@ -2047,6 +2064,10 @@ async fn sources_create(State(state): State<Shared>, Json(body): Json<Value>) ->
         ));
     };
     let data_dir = data_dir_of(&guard);
+    let mut body = body;
+    if let Err(error) = normalize_source_body(&guard, None, &mut body) {
+        return err_response(error);
+    }
     match store_sources::create(local, &body, &data_dir) {
         Ok(source) => {
             mirror_project_config(&guard);
@@ -2073,6 +2094,10 @@ async fn sources_update(
         ));
     };
     let data_dir = data_dir_of(&guard);
+    let mut body = body;
+    if let Err(error) = normalize_source_body(&guard, Some(&id), &mut body) {
+        return err_response(error);
+    }
     match store_sources::update(local, &id, &body, &data_dir) {
         Ok(source) => {
             mirror_project_config(&guard);
@@ -2095,6 +2120,15 @@ async fn sources_delete(State(state): State<Shared>, Path(id): Path<String>) -> 
     let data_dir = data_dir_of(&guard);
     match store_sources::delete(local, &id, &data_dir) {
         Ok(true) => {
+            // 领域库里该源的映射软解绑：源删除后外部对象不再指向旧任务（孤儿/复活）。
+            if let Some(db) = guard.db.as_ref()
+                && let Err(error) = qs_store::reconcile::unlink_source(db, &id, &qs_core::now_ts())
+            {
+                eprintln!("qs-serve: unlink source {id}: {error}");
+            }
+            if let Err(error) = crate::integrations::remove_machine_source(&data_dir, &id) {
+                eprintln!("qs-serve: clean machine source {id}: {error}");
+            }
             mirror_project_config(&guard);
             json_ok(json!({ "version": version::SOURCES, "deleted": true, "id": id }))
         }
@@ -2214,59 +2248,188 @@ fn store_error(error: StoreError) -> Response {
     ))
 }
 
-/// 测连：真库模式下 kind 有 adapter 走适配层（`qs.source_test.v1` 结构化结果），
-/// 没有 adapter 保留 v1 注册表语义（push 只校验配置 / 未知 kind → not_implemented）。
-async fn source_test(State(state): State<Shared>, Path(id): Path<String>) -> Response {
-    let kind = {
+/// 建/改源前归一（ADR-0023）：插件 id、schema、项目值/机器值拆分、按插件 schema 校验。
+fn normalize_source_body(
+    state: &StubState,
+    id: Option<&str>,
+    body: &mut Value,
+) -> Result<(), QsError> {
+    let has_values = body.get("config").is_some()
+        || body.get("credentials").is_some()
+        || body.get("plugin_id").is_some()
+        || body.get("kind").is_some();
+    if !has_values {
+        return Ok(());
+    }
+    let data_dir = data_dir_of(state);
+    let catalog = ints::catalog(&data_dir);
+    let Some(object) = body.as_object_mut() else {
+        return Err(QsError::new(
+            ErrorCode::InvalidArgument,
+            "source body must be an object",
+        ));
+    };
+    let raw = object
+        .get("plugin_id")
+        .and_then(Value::as_str)
+        .or_else(|| object.get("kind").and_then(Value::as_str))
+        .unwrap_or_default();
+    if raw.trim().is_empty() {
+        // 局部更新（只带 config/credentials）沿用库里的插件。
+        return Ok(());
+    }
+    let Some(plugin) = catalog.get(raw) else {
+        // 纯接收源（push/cron）没有插件：保留配置快照，poll 时报「未安装」。
+        let raw = raw.to_owned();
+        object.insert("plugin_id".to_owned(), json!(raw));
+        object.insert("kind".to_owned(), json!(raw));
+        if object.get("config_schema").is_none_or(Value::is_null) {
+            object.insert(
+                "config_schema".to_owned(),
+                json!({"type": "object", "properties": {}}),
+            );
+        }
+        return Ok(());
+    };
+    let plugin_id = plugin.id().to_owned();
+    let config = object.get("config").cloned().unwrap_or_else(|| json!({}));
+    let credential = object
+        .get("credentials")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (project, machine, credential) = ints::split_config(
+        Some(plugin.schema()),
+        &config,
+        Some(&credential),
+        &plugin_id,
+    );
+    let credential = credential.unwrap_or_else(|| json!({}));
+    let source_id = id
+        .map(str::to_owned)
+        .or_else(|| object.get("id").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    if !source_id.is_empty() && machine.as_object().is_some_and(|values| !values.is_empty()) {
+        ints::update_machine_values(&data_dir, &source_id, &machine)?;
+    }
+    ints::validate_source(plugin, &project, Some(&credential))?;
+    object.insert("plugin_id".to_owned(), json!(plugin_id));
+    object.insert("kind".to_owned(), json!(plugin_id));
+    object.insert("config_schema".to_owned(), plugin.schema().clone());
+    object.insert("config".to_owned(), project);
+    if credential
+        .as_object()
+        .is_some_and(|values| !values.is_empty())
+    {
+        object.insert("credentials".to_owned(), credential);
+    } else {
+        object.remove("credentials");
+    }
+    Ok(())
+}
+
+/// `GET /v1/machine/{id}`：本机层值（secret 打码但标记已保存），字段级别来自插件 schema。
+async fn machine_get(State(state): State<Shared>, Path(id): Path<String>) -> Response {
+    let (data_dir, source) = {
         let guard = match lock_state(&state) {
             Ok(guard) => guard,
             Err(resp) => return resp,
         };
-        if guard.db.is_none() {
-            return stub_source_test(&id);
-        }
-        match guard.local_db.as_ref() {
-            Some(local) => match store_sources::get(local, &id) {
-                Ok(Some(source)) => source["kind"].as_str().map(str::to_owned),
-                Ok(None) => None,
-                Err(StoreError::Core(err)) => return err_response(err),
-                Err(other) => return store_error(other),
-            },
-            None => None,
-        }
+        let source = guard
+            .local_db
+            .as_ref()
+            .and_then(|local| store_sources::get(local, &id).ok().flatten());
+        (data_dir_of(&guard), source)
     };
-    if let Some(kind) = kind
-        && adapter_for(&kind).is_some()
-    {
-        // adapter 用 reqwest::blocking（自带 tokio runtime），必须在阻塞线程里跑：
-        // 直接在 async worker 上构造/析构会 panic（tokio blocking shutdown）。
-        let blocking_state = state.clone();
-        let blocking_id = id.clone();
-        let joined =
-            tokio::task::spawn_blocking(move || poller::test_source(&blocking_state, &blocking_id))
-                .await;
-        return match joined {
-            Ok(Ok(outcome)) => json_ok(outcome),
-            Ok(Err(error)) => err_response(error.into_qs_error()),
-            Err(err) => err_response(QsError::with_details(
-                ErrorCode::InternalError,
-                format!("test task failed: {err}"),
-                json!({ "source": id }),
-            )),
-        };
+    let catalog = ints::catalog(&data_dir);
+    let plugin = source
+        .as_ref()
+        .and_then(|source| ints::plugin_for(&catalog, source));
+    let values = ints::machine_values(&ints::load_machine(&data_dir), &id);
+    values_response(&id, &values, plugin.map(|plugin| plugin.schema()))
+}
+
+fn values_response(id: &str, values: &Value, schema: Option<&Value>) -> Response {
+    let mut fields = Vec::new();
+    if let Some(properties) = schema.and_then(|schema| schema["properties"].as_object()) {
+        for (key, property) in properties {
+            let level = if property["x-locator"].as_bool().unwrap_or(false) {
+                "locator"
+            } else if property["x-secret"].as_bool().unwrap_or(false) {
+                "secret"
+            } else {
+                continue;
+            };
+            let saved = values.get(key).and_then(Value::as_str).is_some();
+            fields.push(json!({
+                "key": key,
+                "level": level,
+                "saved": saved,
+                "value": if level == "secret" { Value::Null } else { values.get(key).cloned().unwrap_or(Value::Null) },
+            }));
+        }
     }
-    let guard = match lock_state(&state) {
-        Ok(guard) => guard,
-        Err(resp) => return resp,
+    json_ok(json!({
+        "version": ints::MACHINE_VERSION,
+        "source_id": id,
+        "fields": fields,
+        "values": values,
+    }))
+}
+
+/// `PATCH /v1/machine/{id}`：合并本机值（`null` 删除），写前备份 `machine.json.bak`。
+async fn machine_update(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let data_dir = {
+        let guard = match lock_state(&state) {
+            Ok(guard) => guard,
+            Err(resp) => return resp,
+        };
+        data_dir_of(&guard)
     };
-    match guard.local_db.as_ref() {
-        Some(local) => match store_sources::test_connection(local, &id) {
-            Ok(Some(test)) => json_ok(test),
-            Ok(None) => source_not_found(&id),
-            Err(StoreError::Core(err)) => err_response(err),
-            Err(other) => store_error(other),
-        },
-        None => stub_source_test(&id),
+    let patch = body.get("values").cloned().unwrap_or(body);
+    match ints::update_machine_values(&data_dir, &id, &patch) {
+        Ok(values) => {
+            // 机器层改动后刷新项目文件（若有）里的对应字段拆分，保持快照一致。
+            let state_guard = match lock_state(&state) {
+                Ok(guard) => guard,
+                Err(resp) => return resp,
+            };
+            mirror_project_config(&state_guard);
+            json_ok(json!({ "version": ints::MACHINE_VERSION, "source_id": id, "values": values }))
+        }
+        Err(error) => err_response(error),
+    }
+}
+
+/// 测连：真库模式走插件（`qs.source_test.v1` 结构化结果）；桩模式保留 v1 形状。
+async fn source_test(State(state): State<Shared>, Path(id): Path<String>) -> Response {
+    let has_db = {
+        let guard = match lock_state(&state) {
+            Ok(guard) => guard,
+            Err(resp) => return resp,
+        };
+        guard.db.is_some() && guard.local_db.is_some()
+    };
+    if !has_db {
+        return stub_source_test(&id);
+    }
+    // 插件用 reqwest::blocking（自带 tokio runtime），必须在阻塞线程里跑。
+    let blocking_state = state.clone();
+    let blocking_id = id.clone();
+    let joined =
+        tokio::task::spawn_blocking(move || poller::test_source(&blocking_state, &blocking_id))
+            .await;
+    match joined {
+        Ok(Ok(outcome)) => json_ok(outcome),
+        Ok(Err(error)) => err_response(error.into_qs_error()),
+        Err(err) => err_response(QsError::with_details(
+            ErrorCode::InternalError,
+            format!("test task failed: {err}"),
+            json!({ "source": id }),
+        )),
     }
 }
 

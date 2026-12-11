@@ -1,0 +1,62 @@
+{
+  "type": "object",
+  "properties": {
+    "state": {
+      "type": "string",
+      "enum": [
+        "unread",
+        "all"
+      ],
+      "default": "all",
+      "title": "读取范围",
+      "description": "未读 / 全部"
+    },
+    "limit": {
+      "type": "integer",
+      "default": 50,
+      "title": "最多条数",
+      "description": "单次拉取上限（内核单批上限 500）"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "default": 25000,
+      "title": "超时（毫秒）",
+      "description": "单次命令超时，夹到 [100, 30000]",
+      "x-common": true
+    },
+    "python": {
+      "type": "string",
+      "x-locator": true,
+      "default": "python3",
+      "title": "Python 解释器",
+      "description": "本机 Python 3 路径（机器配置，不进项目文件）"
+    },
+    "aws_pif_script": {
+      "type": "string",
+      "x-locator": true,
+      "title": "PIF 拉取脚本",
+      "description": "aws-assistant skill 里 pif.py 的绝对路径（机器配置）"
+    },
+    "reconcile_mode": {
+      "type": "string",
+      "description": "外部对象关闭后如何处理本地任务：suggest=只记录建议；complete=自动完成；ignore=忽略",
+      "enum": [
+        "suggest",
+        "complete",
+        "ignore"
+      ],
+      "default": "suggest"
+    },
+    "reconcile_guard": {
+      "type": "string",
+      "description": "写回守护：user_modified=上次同步后任务被手动改过就跳过；none=不守护",
+      "enum": [
+        "user_modified",
+        "none"
+      ],
+      "default": "user_modified"
+    }
+  },
+  "required": [],
+  "x-allow-unknown": true
+}

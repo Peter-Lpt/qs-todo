@@ -1,109 +1,71 @@
-# 集成适配层（integrations）
+# 数据源插件（integrations）
 
-本目录放**集成契约文档**：每个渠道一份 `schema.json`（配置页据此渲染表单）+ 一份 README
-（端点、字段映射、限制）。实现代码在独立 crate [`crates/qs-integrations`](../crates/qs-integrations)。
+数据源类型 = **插件**。内置插件与用户插件用同一套契约：目录扫描 + `schema.json`（声明式）或
+`manifest.json` + `exec`（可执行协议）；同一 kind 可多实例。核心模型只认 `plugin_id` / `locator` /
+`config` / 凭据，不出现任何上游产品名。决策见 [ADR-0021](../docs/adr/0021-datasource-plugin-model.md)、
+[ADR-0022](../docs/adr/0022-config-layers.md)、[ADR-0023](../docs/adr/0023-plugin-extension.md)、
+[ADR-0026](../docs/adr/0026-rest-transport.md)。
 
-设计决策见 [ADR-0016](../docs/adr/0016-integrations-framework.md)；上游契约见
-[ADR-0011 ingest](../docs/adr/0011-ingest-dedupe-cursor.md) 与
-[ADR-0012 集成配置](../docs/adr/0012-integration-config.md)。
+## 内置插件
+
+| plugin id | 类型 | 方向 | 说明 |
+|---|---|---|---|
+| `zentao.mybugs` | REST（禅道 legacy 登录） | pull | 我的 Bug：内置 Rust 实现（登录/列表/翻页），不依赖 `~/.agents` 个人脚本 |
+| `zentao.tasks` | REST v1 | pull | 执行（execution）下任务 → canonical item，需要 token |
+| `gitlab.issues` | REST v4 | pull | GitLab issue，支持多实例 |
+| `github.issues` | REST v3 | pull | GitHub issue，支持多实例 |
+| `aws.pif` | 本机命令（x-locator） | pull | 复用 aws-assistant 登录态；脚本路径属机器层 |
+| `wps.sheet` | 本机命令（x-locator） | pull | 金山文档智能表格按列名成待办；脚本路径属机器层 |
+
+`integrations/<plugin_id>/` 下放该插件的 `schema.json`（表单与校验的唯一事实源）和 README。
+扫描顺序：仓库内置 → `<data_dir>/plugins/<id>/`（用户插件，同名以用户目录为准）。
 
 ## 目录
 
-| 渠道 | 方向 | 状态 | 说明 |
-|---|---|---|---|
-| [`gitlab/`](gitlab/README.md) | pull（REST v4） | 可用 | issue 列表 → canonical item；公开文档可核实 |
-| [`zentao/`](zentao/README.md) | pull（REST v1） | 可用（按执行） | execution 下任务 → canonical item；公开文档可核实 |
-| [`zentao_bugs/`](zentao_bugs/README.md) | pull（本机 CLI 桥接） | 可用 | 调用本机禅道脚本拉「我的 Bug」；复用本机登录态，无新增密钥 |
-| [`pif/`](pif/README.md) | pull（本机 CLI 桥接） | 可用（当前 0 条） | 调用本机 AWS 助手脚本拉 PIF；复用本机登录态，无新增密钥 |
-| [`wps/`](wps/README.md) | pull（本机 CLI 桥接） | 待真实链接 | 本机 WPS CLI 读多维表格按列名成待办；映射已用假数据验证 |
+| 目录 | 说明 |
+|---|---|
+| [`zentao.mybugs/`](zentao.mybugs/README.md) | 禅道「我的 Bug」（内置 REST） |
+| [`zentao.tasks/`](zentao.tasks/README.md) | 禅道执行任务（REST v1） |
+| [`gitlab.issues/`](gitlab.issues/README.md) | GitLab issue（REST v4） |
+| [`github.issues/`](github.issues/README.md) | GitHub issue（REST v3） |
+| [`aws.pif/`](aws.pif/README.md) | AWS PIF（本机 CLI 桥接） |
+| [`wps.sheet/`](wps.sheet/README.md) | WPS 智能表格（本机 CLI 桥接） |
+
+## 三种接入方式
+
+1. **声明式插件（推荐给只读列表）**：只放 `schema.json`，字段标 `x-locator`（本机路径/命令，进
+   `machine.json`）、`x-secret`（凭据）、`x-sort`（排序）、`x-reconcile`（状态回写规则）、
+   `x-allow-unknown`（是否允许未知配置键）。没有可执行代码的源类型（如 push/webhook 接收端）
+   也可以只用声明式 schema 落库。
+2. **可执行协议插件（第三方脚本）**：`manifest.json` 声明 `id` / `schema` / `exec`（命令模板，支持
+   `{{config.x}}`、`{{locator.x}}`），进程 `stdin` 收到一份 JSON（`{source_id, config, credentials,
+   cursor}`），`stdout` 最后一行返回 `{"items":[canonical item...],"cursor":{...}}` 或
+   `{"error":{...}}`。进程在独立进程组运行，整体超时后 kill 进程组；错误沿 `AdapterError` 分类上报。
+3. **Rust 内置适配器**：需要复杂鉴权/分页的源（GitLab/GitHub/禅道）编译进二进制，走统一
+   `Transport`（分页 cursor、429/5xx 退避、ETag 增量），不读写数据库。
 
 ## 数据流
 
 ```
-sources.config（非敏感） + credential_ref 解析出的凭据（仅内存）
-        │
+项目层 config（地址/项目/范围） + machine.json（x-locator / x-secret） + creds 文件
+        │  合并优先级：schema 默认 < integrations.common < 源 config < 机器层
         ▼
 adapter.poll(config, credential, cursor) ──► PollBatch{items, next_cursor, dropped, note}
-        │                                        （canonical item，ADR-0011）
+        │                                    （canonical item，ADR-0011）
         ▼
-POST /v1/ingest ──► 去重 (source, external_id) / 水位 / stale 判定 / changes
+POST /v1/ingest ──► 去重 (source, external_id) / 游标水位 / 双状态轴 / changes
+        │
+        └─► pull 对账：外部 closed → 本地按 reconcile_mode / reconcile_guard 完成（ADR-0025）
 ```
 
-适配层职责边界：
+适配层职责边界：拼请求、解析响应、映射 canonical item、解释 cursor、失败归类；**不负责**去重、
+写库、调度（内核），也不读项目配置文件（配置与凭据由调用方注入）。
 
-- **负责**：拼请求、解析响应、映射 canonical item、解释并推进 cursor、把失败归类；
-- **不负责**：去重、写库、水位落库、调度（内核）；不读配置文件（配置与凭据都由调用方注入），
-  只有外部命令路径允许环境变量兜底（见下）。
+## 新增一个 kind
 
-### 本机 CLI 桥接渠道
-
-`zentao_bugs`/`pif`/`wps` 不是 HTTP 集成，而是**阻塞执行本机已登录的 CLI**：
-
-```
-adapter.poll ──► adapters/bridge（std::process::Command + 超时/kill）
-             ──► 本机 CLI（外部命令，路径走配置或 QS_* 环境变量）──► 本机登录态（不新增密钥）
-             ──► JSON → canonical item
-```
-
-- 超时用 `try_wait` 轮询实现，不引入新依赖；超时 `retryable`、非零退出按 stderr
-  登录关键字分 `needs_auth`/`config_error`、非法 JSON 为 `config_error`；
-- 每轮返回当前完整列表（CLI 没有增量参数），cursor 仍输出以便后台定时轮询续跑，
-  去重由内核 `(source, external_id)` 负责。
-
-**外部命令路径解析顺序**：配置项（界面填的） > 环境变量 > 明确报配置错。
-
-| 渠道 | 配置项 | 环境变量 |
-|---|---|---|
-| `zentao_bugs` | `script` | `QS_ZENTAO_BUGS_SCRIPT` |
-| `pif` | `script` | `QS_PIF_SCRIPT` |
-| `wps` | `cli` / `resolve_script` | `QS_WPS_CLI` / `QS_WPS_RESOLVE_SCRIPT` |
-
-路径支持 `~` 展开；仓库根 `.env.example` 列出了运行期可覆盖的环境变量（不含任何真实路径/凭据）。
-
-## schema 子集（与 ADR-0012 一致）
-
-支持 `type`（string/integer/number/boolean）、`properties`、`required`、`enum`、
-`default`、`description`，以及扩展 `"x-secret": true`：
-
-- `x-secret` 字段**只能**通过凭据注入，出现在 `config` 里会被拒绝（ADR-0012 规则 2）；
-- `required` 里的 `x-secret` 字段跳过存在性校验——凭据缺失由测连返回 `needs_auth` 兜底；
-- 每个 `integrations/<kind>/schema.json` 必须与代码 `config_schema()` 完全一致，
-  `cargo test -p qs-integrations` 里的契约测试会钉死（防止配置页与校验漂移）。
-
-## 失败态（ADR-0011 退出码 / ADR-0012 状态）
-
-| 适配层失败态 | `sources.status.state` | 退出码 | 内核行为 | 典型来源 |
-|---|---|---|---|---|
-| `retryable` | `error` | 1 | 指数退避重试 | 超时、连不上、429、5xx、响应不是 JSON |
-| `config_error` | `config_error` | 2 | 停轮询，等用户改配置 | 缺必填、类型不符、未知字段、404（地址/项目错） |
-| `needs_auth` | `needs_auth` | 3 | 停轮询，提示重新授权 | 401/403、`errcode: 401`、CLI 报登录过期 |
-| `not_implemented` | `not_implemented` | 2 | 不轮询，界面说明原因 | 保留给无公开接口的渠道（PIF/WPS 已改 CLI 桥接） |
-
-`test_connection` 不产生 items、不写 DB；`poll` 的失败直接返回上述四态之一。
-
-## cursor 语义
-
-`PageCursor` 是对内核不透明的 JSON 串：`{v, watermark, page, sweep_max}`。
-
-- 逐页拉取时 `page` 前进，**整轮 sweep 结束才把 `watermark` 推到本轮见过的最大源时间**；
-- 中途崩溃/失败只会重拉，不会漏数据（内核按 `(source, external_id)` 去重兜底）；
-- 水位单调不回退；解析失败的条目「宁重不丢」；
-- `poll` 必须输出 `next_cursor`（ADR-0011），首轮从 `None` 开始。
-
-## 新增一个渠道（4 步）
-
-1. `crates/qs-integrations/src/adapters/<kind>.rs`：实现 `Adapter`（`kind`/`config_schema`/
-   `test_connection`/`poll`），字段来源写官方文档 URL；
-2. `adapters/mod.rs` 加模块、`adapter.rs` 的 `builtin_adapters()` 加一行；
-3. `integrations/<kind>/schema.json` + `integrations/<kind>/README.md`；
-4. 本地 mock server 集成测试（不访问外网）——成功、401、超时、坏条目、cursor 分页。
-
-## 测试
-
-```bash
-cargo test -p qs-integrations                    # 单元 + 集成（本地 mock，无外网）
-cargo clippy -p qs-integrations --all-targets -q -- -D warnings
-```
-
-mock server 在 `crates/qs-integrations/tests/common/mod.rs`（手写 `TcpListener`，
-真实 HTTP 1.1 字节，200/401/404/429/500/超时都可脚本化）。
+1. 建 `integrations/<id>/schema.json`（id 用 `<产品>.<视图>` 命名空间，如 `my.co_v2_view`）。
+2. 需要代码就加 `manifest.json` + `exec`，本地 `stdin/stdout` 自测；或直接放
+   `<data_dir>/plugins/<id>/` 做用户插件（不改核心代码）。
+3. GUI 设置页会扫描到新插件并按 schema 渲染表单，无需改前端。
+4. 加契约测试：`integrations/*/schema.json` 必须通过 `cargo test -p qs-integrations`，示例见
+   `crates/qs-integrations/tests/plugin_demo.rs`。

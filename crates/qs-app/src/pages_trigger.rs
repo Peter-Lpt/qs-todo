@@ -675,7 +675,13 @@ pub fn triage_actions(
     }
 
     ui.row().w_fill().gap(6.0).children(|ui| {
-        if ui.button("无效").small().tooltip("快捷键 1").clicked() {
+        if ui
+            .button("无效")
+            .small()
+            .ghost()
+            .tooltip("快捷键 1")
+            .clicked()
+        {
             intents.push(ChainIntent::Triage {
                 item_id: item.id.clone(),
                 choice: TriageChoice::Invalid {
@@ -687,7 +693,7 @@ pub fn triage_actions(
         if ui
             .button("转今日")
             .small()
-            .primary()
+            .link()
             .tooltip("快捷键 2：直接生成待办（截止按数据源偏好，默认不带）")
             .clicked()
         {

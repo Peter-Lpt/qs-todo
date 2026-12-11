@@ -20,7 +20,7 @@ pub fn creds_dir(data_dir: &Path) -> PathBuf {
 /// 列出集成（不含任何明文凭据，只给 `has_credential`）。
 pub fn list(local: &Db) -> Result<Vec<Value>> {
     let mut stmt = local.conn().prepare(
-        "SELECT id, kind, name, enabled, config_schema, config, credential_ref, status,
+        "SELECT id, plugin_id, kind, name, enabled, config_schema, config, credential_ref, status,
                 created_at, updated_at
          FROM sources ORDER BY id",
     )?;
@@ -33,7 +33,7 @@ pub fn get(local: &Db, id: &str) -> Result<Option<Value>> {
     let row = local
         .conn()
         .query_row(
-            "SELECT id, kind, name, enabled, config_schema, config, credential_ref, status,
+            "SELECT id, plugin_id, kind, name, enabled, config_schema, config, credential_ref, status,
                     created_at, updated_at
              FROM sources WHERE id = ?1",
             [id],
@@ -63,6 +63,13 @@ pub fn create(local: &Db, body: &Value, data_dir: &Path) -> Result<Value> {
         )));
     }
     let kind = required_str(body, "kind")?;
+    // 新客户端传 plugin_id；旧客户端只传 kind，二者都当插件 id 用。
+    let plugin_id = body
+        .get("plugin_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(kind);
     let schema = body
         .get("config_schema")
         .cloned()
@@ -73,12 +80,12 @@ pub fn create(local: &Db, body: &Value, data_dir: &Path) -> Result<Value> {
     let now = qs_core::now_ts();
     local.conn().execute(
         "INSERT INTO sources
-           (id, kind, name, enabled, config_schema, config, credential_ref, status,
+           (id, plugin_id, kind, name, enabled, config_schema, config, credential_ref, status,
             created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, '{}', ?7, ?7)",
+         VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, NULL, '{}', ?7, ?7)",
         params![
             id,
-            kind,
+            plugin_id,
             body["name"].as_str().unwrap_or(&id),
             body["enabled"].as_bool().unwrap_or(false) as i64,
             schema.to_string(),
@@ -109,11 +116,19 @@ pub fn update(local: &Db, id: &str, body: &Value, data_dir: &Path) -> Result<Val
         .cloned()
         .unwrap_or_else(|| current["config"].clone());
     validate_config(&schema, &config)?;
-    let kind = body["kind"].as_str().unwrap_or_else(|| {
-        current["kind"]
-            .as_str()
-            .expect("kind is always a string in db")
-    });
+    let plugin_id = body
+        .get("plugin_id")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("kind").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            current["plugin_id"]
+                .as_str()
+                .or_else(|| current["kind"].as_str())
+                .expect("plugin id is always a string in db")
+                .to_owned()
+        });
     let name = body["name"].as_str().unwrap_or_else(|| {
         current["name"]
             .as_str()
@@ -124,11 +139,11 @@ pub fn update(local: &Db, id: &str, body: &Value, data_dir: &Path) -> Result<Val
         .unwrap_or_else(|| current["enabled"].as_bool().unwrap_or(false));
     let now = qs_core::now_ts();
     local.conn().execute(
-        "UPDATE sources SET kind = ?1, name = ?2, enabled = ?3, config_schema = ?4,
-                            config = ?5, updated_at = ?6
+        "UPDATE sources SET plugin_id = ?1, kind = ?1, name = ?2, enabled = ?3,
+                            config_schema = ?4, config = ?5, updated_at = ?6
          WHERE id = ?7",
         params![
-            kind,
+            plugin_id,
             name,
             enabled as i64,
             schema.to_string(),
@@ -197,111 +212,31 @@ pub fn set_status(local: &Db, id: &str, status: &Value) -> Result<()> {
     Ok(())
 }
 
-/// 统一测连（ADR-0012 规则 3）：只读设备库，不写 changes/items、不联网（v1 无 adapter）。
-pub fn test_connection(local: &Db, id: &str) -> Result<Option<Value>> {
-    let Some(source) = get(local, id)? else {
-        return Ok(None);
-    };
-    let schema = source["config_schema"].clone();
-    let config = source["config"].clone();
-    let mut error = None;
-
-    if let Err(err) = validate_config(&schema, &config) {
-        let (code, message) = match err {
-            StoreError::Core(err) => (err.code.as_str().to_owned(), err.message),
-            other => ("internal_error".to_owned(), other.to_string()),
-        };
-        error = Some(json!({ "code": code, "message": message }));
-    }
-    if error.is_none() && schema_requires_secret(&schema) && !has_credential(&source) {
-        error = Some(json!({
-            "code": "needs_auth",
-            "message": "凭据未配置（保存时放在 credentials 里）",
-        }));
-    }
-    if error.is_none() {
-        match source["kind"].as_str().unwrap_or_default() {
-            // v1 框架期：push 类只校验配置，没有远端可测。
-            "push" => {}
-            // 轮询类集成需要 adapter（v2 才写），框架期给结构化「未实现」而不是裸错误。
-            other => {
-                error = Some(json!({
-                    "code": "not_implemented",
-                    "message": format!("adapter for kind {other} not installed in v1"),
-                }));
-            }
-        }
-    }
-
-    let ok = error.is_none();
-    let test = json!({
-        "version": "qs.source_test.v1",
-        "ok": ok,
-        "latency_ms": 0,
-        "error": error,
-    });
-    let status = json!({
-        "state": if ok { "ok" } else { "error" },
-        "last_error": test["error"],
-        "last_checked_at": qs_core::now_ts(),
-        "last_success_at": if ok { Value::String(qs_core::now_ts()) } else { Value::Null },
-    });
-    local.conn().execute(
-        "UPDATE sources SET status = ?1, updated_at = ?2 WHERE id = ?3",
-        params![status.to_string(), qs_core::now_ts(), id],
-    )?;
-    Ok(Some(test))
-}
-
-/// 读回某个源已存的凭据明文（项目配置回写用；调用方负责不落日志）。
-///
-/// 路径规则与 `store_credentials` 一致：`<data_dir>/creds/<id>.json`；不存在返回 `None`。
-pub fn read_credential(data_dir: &Path, id: &str) -> Result<Option<Value>> {
-    if id.contains('/') || id.contains('\\') || id.contains("..") {
-        return Ok(None);
-    }
-    let path = creds_dir(data_dir).join(format!("{id}.json"));
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(StoreError::Io(error)),
-    };
-    serde_json::from_str(&raw)
-        .map(Some)
-        .map_err(|error| internal(&format!("credential file is not valid JSON: {error}")))
-}
-
-/// 是否已经存过凭据（只看引用，不读明文）。
-pub fn has_credential(source: &Value) -> bool {
-    source["has_credential"].as_bool().unwrap_or(false)
-}
-
-fn schema_requires_secret(schema: &Value) -> bool {
-    schema["properties"]
-        .as_object()
-        .map(|props| {
-            props
-                .values()
-                .any(|prop| prop["x-secret"].as_bool().unwrap_or(false))
-        })
-        .unwrap_or(false)
-}
-
 fn row_to_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let config_schema: String = row.get(4)?;
-    let config: String = row.get(5)?;
-    let status: String = row.get(7)?;
+    let plugin_id: String = row.get("plugin_id")?;
+    let kind: String = row.get("kind")?;
+    // 旧行 plugin_id 为空时回落到 kind（migration 已回填，双保险）。
+    let plugin_id = if plugin_id.is_empty() {
+        kind
+    } else {
+        plugin_id
+    };
+    let config_schema: String = row.get("config_schema")?;
+    let config: String = row.get("config")?;
+    let status: String = row.get("status")?;
     Ok(json!({
-        "id": row.get::<_, String>(0)?,
-        "kind": row.get::<_, String>(1)?,
-        "name": row.get::<_, String>(2)?,
-        "enabled": row.get::<_, i64>(3)? != 0,
+        "id": row.get::<_, String>("id")?,
+        "plugin_id": plugin_id,
+        // 旧客户端只认 kind：对外保持 kind == 插件 id。
+        "kind": plugin_id.clone(),
+        "name": row.get::<_, String>("name")?,
+        "enabled": row.get::<_, i64>("enabled")? != 0,
         "config_schema": serde_json::from_str(&config_schema).unwrap_or(Value::Null),
         "config": serde_json::from_str(&config).unwrap_or(Value::Null),
-        "has_credential": row.get::<_, Option<String>>(6)?.is_some(),
+        "has_credential": row.get::<_, Option<String>>("credential_ref")?.is_some(),
         "status": serde_json::from_str(&status).unwrap_or(Value::Null),
-        "created_at": row.get::<_, String>(8)?,
-        "updated_at": row.get::<_, String>(9)?,
+        "created_at": row.get::<_, String>("created_at")?,
+        "updated_at": row.get::<_, String>("updated_at")?,
     }))
 }
 
@@ -378,20 +313,36 @@ fn validate_config(schema: &Value, config: &Value) -> Result<()> {
         .as_object()
         .cloned()
         .unwrap_or_default();
+    // 外部插件可以不带 schema：字段由插件自己校验，这里只保证是对象。
+    if properties.is_empty() {
+        return Ok(());
+    }
+    let allow_unknown = schema["x-allow-unknown"].as_bool().unwrap_or(false);
     for (key, value) in config {
-        if !properties.contains_key(key) {
+        // 插件 schema 可声明 x-allow-unknown：扩展字段透传（ADR-0024）；
+        // 用户自定义 schema 默认严格，避免拼写错误静默吞掉。
+        let Some(property) = properties.get(key) else {
+            if allow_unknown {
+                continue;
+            }
             return Err(invalid_config(
                 format!("unknown config field: {key}"),
                 json!({ "field": key }),
             ));
-        }
-        if properties[key]["x-secret"].as_bool().unwrap_or(false) {
+        };
+        if property["x-secret"].as_bool().unwrap_or(false) {
             return Err(invalid_config(
                 format!("secret field {key} must be sent via credentials, not config"),
                 json!({ "field": key }),
             ));
         }
-        if !value_matches(properties[key]["type"].as_str().unwrap_or("string"), value) {
+        if property["x-locator"].as_bool().unwrap_or(false) {
+            return Err(invalid_config(
+                format!("locator field {key} belongs to machine config, not source config"),
+                json!({ "field": key }),
+            ));
+        }
+        if !value_matches(property["type"].as_str().unwrap_or("string"), value) {
             return Err(invalid_config(
                 format!("config field {key} has wrong type"),
                 json!({ "field": key }),
@@ -425,6 +376,13 @@ fn validate_config(schema: &Value, config: &Value) -> Result<()> {
             {
                 continue;
             }
+            if properties
+                .get(field)
+                .map(|prop| prop["x-locator"].as_bool().unwrap_or(false))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if !config.contains_key(field) {
                 return Err(invalid_config(
                     format!("missing required config field: {field}"),
@@ -447,6 +405,22 @@ fn value_matches(kind: &str, value: &Value) -> bool {
 }
 
 // ---------- 凭据引用（只存引用；文件 0600） ----------
+
+/// 读凭据明文（只在一次调用内存里活；调用方负责不回显、不落日志）。
+pub fn read_credential(data_dir: &Path, id: &str) -> Result<Option<Value>> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Ok(None);
+    }
+    let path = creds_dir(data_dir).join(format!("{id}.json"));
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StoreError::Io(error)),
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|error| internal(&format!("credential file is not valid JSON: {error}")))
+}
 
 fn store_credentials(
     local: &Db,
@@ -487,7 +461,8 @@ fn store_credentials(
         })
         .unwrap_or_default();
     for key in secrets.keys() {
-        if !secret_properties.contains(&key.as_str()) {
+        // 外部插件没有 schema 时不限制键名，只要求值是字符串。
+        if !secret_properties.is_empty() && !secret_properties.contains(&key.as_str()) {
             return Err(invalid_config(
                 format!("unknown credential field: {key}"),
                 json!({ "field": format!("credentials.{key}") }),

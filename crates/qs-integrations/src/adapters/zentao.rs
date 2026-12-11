@@ -30,6 +30,7 @@ use crate::cursor::PageCursor;
 use crate::error::{AdapterError, TestOutcome};
 use crate::http::{HttpRequest, Transport, url_with_query};
 use crate::item::{CanonicalItem, DroppedItem, PollBatch};
+use crate::plugin::Manifest;
 use crate::schema;
 
 /// 单页默认任务数（文档响应示例 `limit: 100`）。
@@ -58,37 +59,12 @@ impl ZentaoAdapter {
     }
 
     /// 配置 schema（与 `integrations/zentao/schema.json` 必须一致，测试会断言）。
+    /// 配置 schema：唯一事实源是 `integrations/zentao.tasks/schema.json`（编译期内嵌）。
     pub fn schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "base_url": {
-                    "type": "string",
-                    "description": "禅道地址（含协议与端口，不含 /api.php），如 http://zentao.example.com"
-                },
-                "execution_id": {
-                    "type": "integer",
-                    "description": "执行（sprint/阶段）ID；API v1 以执行为单位返回任务（文档 2.13.1）"
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "单页任务数（服务端可能在响应 limit 里给出实际值）",
-                    "default": DEFAULT_LIMIT
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "x-common": true,
-                    "description": "单次 HTTP 超时（毫秒），上限 30000（ADR-0011 适配器单次运行 ≤30s）",
-                    "default": 10_000
-                },
-                "token": {
-                    "type": "string",
-                    "description": "禅道 API Token（Token 头；获取方式见文档 2.2.1 获取Token）",
-                    "x-secret": true
-                }
-            },
-            "required": ["base_url", "execution_id", "token"]
-        })
+        serde_json::from_str(include_str!(
+            "../../../../integrations/zentao.tasks/schema.json"
+        ))
+        .expect("schema.json 必须合法")
     }
 
     fn api_base(config: &Config) -> Result<String, AdapterError> {
@@ -230,12 +206,17 @@ impl ZentaoAdapter {
 }
 
 impl Adapter for ZentaoAdapter {
-    fn kind(&self) -> &'static str {
-        "zentao"
-    }
-
-    fn config_schema(&self) -> Value {
-        Self::schema()
+    fn manifest(&self) -> Manifest {
+        crate::plugin::Manifest::builtin("zentao.tasks", "禅道任务", "zentao", Self::schema())
+            .with_description("禅道 REST API v1：按执行拉取任务")
+            .with_status_map(&[
+                ("wait", "open"),
+                ("doing", "open"),
+                ("pause", "open"),
+                ("done", "closed"),
+                ("closed", "closed"),
+                ("cancel", "cancelled"),
+            ])
     }
 
     fn test_connection(&self, config: &Config, credential: Option<&Credentials>) -> TestOutcome {

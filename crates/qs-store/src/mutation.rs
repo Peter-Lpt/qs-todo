@@ -57,6 +57,27 @@ impl<'a> Mutations<'a> {
         ops: &[Value],
         dry_run: bool,
     ) -> Result<BatchOutcome, QsError> {
+        self.apply_kind(mutation_id, ops, dry_run, "user", None)
+    }
+
+    /// 系统批次（同步对账等）：kind=system，actor 标明来源；幂等与 changes 语义同用户批次。
+    pub fn apply_system(
+        &self,
+        mutation_id: &str,
+        ops: &[Value],
+        actor: &str,
+    ) -> Result<BatchOutcome, QsError> {
+        self.apply_kind(mutation_id, ops, false, "system", Some(actor))
+    }
+
+    fn apply_kind(
+        &self,
+        mutation_id: &str,
+        ops: &[Value],
+        dry_run: bool,
+        kind: &str,
+        actor: Option<&str>,
+    ) -> Result<BatchOutcome, QsError> {
         if ops.len() > MAX_OPS_PER_BATCH {
             return Err(QsError::with_details(
                 ErrorCode::TooManyOps,
@@ -79,7 +100,7 @@ impl<'a> Mutations<'a> {
             }
         }
 
-        let request = canonical_json(&json!({ "kind": "user", "ops": ops }));
+        let request = canonical_json(&json!({ "kind": kind, "ops": ops }));
         let tx = self.db.conn().unchecked_transaction().map_err(db_err)?;
 
         // 幂等：同 id 同请求 → 原样返回首次结果；同 id 不同请求 → 409。
@@ -105,8 +126,14 @@ impl<'a> Mutations<'a> {
         let applied_at = time::now_ts();
         tx.execute(
             "INSERT INTO mutations (id, kind, undo_of, request, result, actor, created_at, applied_at)
-             VALUES (?1, 'user', NULL, ?2, '{}', ?3, ?4, ?4)",
-            params![mutation_id, request, batch_actor(&parsed), applied_at],
+             VALUES (?1, ?2, NULL, ?3, '{}', ?4, ?5, ?5)",
+            params![
+                mutation_id,
+                kind,
+                request,
+                actor.unwrap_or_else(|| batch_actor(&parsed)),
+                applied_at
+            ],
         )
         .map_err(db_err)?;
 
@@ -1244,6 +1271,14 @@ fn apply_op(
             }
             tx.execute("DELETE FROM tasks WHERE id = ?1", [id])
                 .map_err(db_err)?;
+            // 彻底删除后解除外部对象映射：否则同一 external_id 再建任务会被「已链接」挡住，
+            // 也对账留下一条永远查不到任务的死链（软解绑，不物理删）。
+            tx.execute(
+                "UPDATE external_links SET task_id = NULL, unlinked_at = ?1, updated_at = ?1
+                 WHERE task_id = ?2",
+                params![at, id],
+            )
+            .map_err(db_err)?;
             let mut fields = Map::new();
             fields.insert("id".to_owned(), json!(id));
             push_change(
@@ -1703,6 +1738,50 @@ fn create_task(
         ],
     )
     .map_err(db_err)?;
+    // 带来源的任务自动建映射（ADR-0025）：一个 task 可合并多个外部对象，这里只建 1:1 的首条。
+    // 已指向别的活跃任务时拒绝（否则会抢走映射、把别人的任务改成完成）；已解绑/软删的可以重绑。
+    if let (Some(source_id), Some(external_id)) = (&draft.source_id, &draft.external_id) {
+        let existing: Option<(Option<String>, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT task_id, unlinked_at, deleted_at FROM external_links
+                 WHERE source_id = ?1 AND external_id = ?2",
+                params![source_id, external_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO external_links
+                       (id, source_id, external_id, task_id, created_at, updated_at,
+                        last_task_updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5)",
+                    params![format!("el-{id}"), source_id, external_id, id, at],
+                )
+                .map_err(db_err)?;
+            }
+            Some((linked, unlinked, _deleted)) => {
+                if linked.as_deref() != Some(id.as_str()) && unlinked.is_none() && linked.is_some()
+                {
+                    return Err(QsError::with_details(
+                        ErrorCode::InvalidArgument,
+                        format!("external object already linked: {source_id}/{external_id}"),
+                        json!({ "entity": "external_link", "source_id": source_id,
+                                "external_id": external_id, "task_id": linked }),
+                    ));
+                }
+                tx.execute(
+                    "UPDATE external_links
+                     SET task_id = ?1, unlinked_at = NULL, deleted_at = NULL,
+                         last_task_updated_at = ?2, updated_at = ?2
+                     WHERE source_id = ?3 AND external_id = ?4",
+                    params![id, at, source_id, external_id],
+                )
+                .map_err(db_err)?;
+            }
+        }
+    }
     let mut fields = Map::new();
     fields.insert("title".to_owned(), diff_entry(None, Some(&draft.title)));
     fields.insert("status".to_owned(), diff_entry(None, Some("todo")));

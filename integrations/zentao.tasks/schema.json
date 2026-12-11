@@ -1,0 +1,59 @@
+{
+  "type": "object",
+  "properties": {
+    "base_url": {
+      "type": "string",
+      "title": "禅道地址",
+      "description": "禅道根地址，例如 https://zentao.example.com"
+    },
+    "execution_id": {
+      "type": "integer",
+      "title": "执行 ID",
+      "description": "要同步的禅道执行（迭代）id"
+    },
+    "limit": {
+      "type": "integer",
+      "default": 100,
+      "title": "每页条数",
+      "description": "单页拉取条数"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "default": 10000,
+      "title": "超时（毫秒）",
+      "description": "单次请求超时，夹到 [100, 30000]",
+      "x-common": true
+    },
+    "token": {
+      "type": "string",
+      "x-secret": true,
+      "title": "API Token",
+      "description": "禅道「令牌」；只存凭据文件，不进配置"
+    },
+    "reconcile_mode": {
+      "type": "string",
+      "description": "外部对象关闭后如何处理本地任务：suggest=只记录建议；complete=自动完成；ignore=忽略",
+      "enum": [
+        "suggest",
+        "complete",
+        "ignore"
+      ],
+      "default": "suggest"
+    },
+    "reconcile_guard": {
+      "type": "string",
+      "description": "写回守护：user_modified=上次同步后任务被手动改过就跳过；none=不守护",
+      "enum": [
+        "user_modified",
+        "none"
+      ],
+      "default": "user_modified"
+    }
+  },
+  "required": [
+    "base_url",
+    "execution_id",
+    "token"
+  ],
+  "x-allow-unknown": true
+}

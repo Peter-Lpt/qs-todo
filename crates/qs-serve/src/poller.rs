@@ -1,38 +1,45 @@
-//! 适配层 ↔ 内核接线（ADR-0016）：`/v1/sources/{id}/test` 与手动/定时 poll 的共享实现。
+//! 插件层 ↔ 内核接线（ADR-0021/0022）：`/v1/sources/{id}/test` 与手动/定时 poll 的共享实现。
 //!
-//! poll 复用 `/v1/ingest` 的落库路径（`qs.batch.v1` 信封 → `store::ingest::apply`），
-//! 不复制去重/幂等/cursor 逻辑；网络调用不持 `Shared` 锁（锁只覆盖设备库读写）。
-//!
-//! 失败语义对齐 ADR-0011/0012：adapter 错误按 `FailureKind` 映射错误码并写回 source status；
-//! 未知 kind（没有 adapter）→ 404；push-only（pif/wps）空批次 + note，不写 cursor。
+//! poll 复用 `/v1/ingest` 的落库路径，不复制去重/幂等/cursor 逻辑；网络调用不持 `Shared` 锁。
+//! 配置按 defaults < common < 源配置 < 机器值 合成（见 `integrations::effective_config`）；
+//! 凭据 = 凭据文件（v1 兼容）+ 机器层 x-secret。
 
-use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use qs_core::{ErrorCode, QsError};
-use qs_integrations::{AdapterError, FailureKind, PollBatch, SourceSession, TestOutcome};
+use qs_integrations::{AdapterError, Config, Credentials, FailureKind, PollBatch, TestOutcome};
 use qs_store::ingest as store_ingest;
+use qs_store::reconcile;
 use qs_store::settings as store_settings;
 use qs_store::sources as store_sources;
 use qs_store::{Db, StoreError};
 use serde_json::{Value, json};
 
 use crate::api::{Shared, StubState, data_dir_of};
+use crate::integrations as ints;
 
 /// `test` / `poll` 的失败（API 层统一转 `QsError`；不 panic）。
 #[derive(Debug)]
 pub enum PollError {
     /// 源不存在（404）。
     NotFound(String),
-    /// kind 没有已安装的 adapter（404：不是可轮询的集成）。
+    /// 源没有对应插件（404）。
     NoAdapter(String),
-    /// adapter 失败（映射 ADR-0011 错误码，并已写回 status）。
+    /// 插件失败（映射 ADR-0011 错误码，并已写回 status）。
     Adapter(AdapterError),
     /// 存储层失败。
     Store(StoreError),
     /// 运行环境不完整（如契约桩模式没有真库）。
     Internal(String),
+    /// 插件返回的配置/凭据不合法。
+    Config(QsError),
+}
+
+impl From<QsError> for PollError {
+    fn from(error: QsError) -> Self {
+        Self::Config(error)
+    }
 }
 
 impl PollError {
@@ -55,102 +62,178 @@ impl PollError {
                 QsError::new(ErrorCode::InternalError, format!("storage error: {other}"))
             }
             Self::Internal(message) => QsError::new(ErrorCode::InternalError, message),
+            Self::Config(error) => error,
         }
     }
 }
 
-/// 手动 poll 一个源：读配置/凭据/游标 → adapter 拉一页 → 走 ingest 落库 → 写回状态。
-pub fn poll_source(shared: &Shared, id: &str) -> Result<Value, PollError> {
-    // ① 短锁：只读设备库快照（源、游标、数据目录），不持锁跑网络。
-    let (source, cursor, data_dir) = {
-        let state = lock(shared)?;
-        let local = local_db(&state)?;
-        let Some((source, cursor)) = fetch(local, id)? else {
-            return Err(PollError::NotFound(id.to_owned()));
-        };
-        let merged = merge_common(local, &source)?;
-        (
-            source_with_config(source, merged),
-            cursor,
-            data_dir_of(&state),
-        )
-    };
+struct Snapshot {
+    source: Value,
+    cursor: Option<String>,
+    common: Value,
+    data_dir: std::path::PathBuf,
+}
 
-    // ② 无锁：读凭据文件 + 网络请求。
-    let credential = credential_for(&data_dir, id)?;
-    let batch = match run_adapter(&source, credential, cursor.as_deref()) {
+/// 手动 poll 一个源：合成配置/凭据 → 插件拉一页 → ingest 落库 → 外部终态回写。
+pub fn poll_source(shared: &Shared, id: &str) -> Result<Value, PollError> {
+    let snapshot = {
+        let state = lock(shared)?;
+        snapshot(&state, id)?
+    };
+    let data_dir = snapshot.data_dir.clone();
+    let catalog = ints::catalog(&data_dir);
+    let Some(plugin) = ints::plugin_for(&catalog, &snapshot.source) else {
+        return Err(PollError::NoAdapter(
+            snapshot.source["kind"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        ));
+    };
+    let machine = ints::machine_values(&ints::load_machine(&data_dir), id);
+    let config = ints::effective_config(plugin, &snapshot.source, &snapshot.common, &machine);
+    let credential_file = credential_for(&data_dir, id)?;
+    let credentials = ints::credentials(plugin, credential_file.as_ref(), &machine)?;
+    let mut batch = match plugin.poll(&config, credentials.as_ref(), snapshot.cursor.as_deref()) {
         Ok(batch) => batch,
-        Err(PollError::Adapter(error)) => {
+        Err(error) => {
             let state = lock(shared)?;
             record_failure(local_db(&state)?, id, &error)?;
             return Err(PollError::Adapter(error));
         }
-        Err(other) => return Err(other),
     };
-
-    // ③ 短锁：复用 ingest 落库并写回成功状态。
+    // canonical 外部状态由 manifest.status_map 统一映射（适配器只吐原始 status）。
+    // 可执行插件在 command_plugin 里已映射；内置 REST 适配器在这里补齐，避免两套口径。
+    for item in &mut batch.items {
+        if item.state.is_none() {
+            item.state = Some(
+                plugin
+                    .manifest
+                    .external_state(item.status.as_deref())
+                    .to_owned(),
+            );
+        }
+    }
     let state = lock(shared)?;
-    land(state.db.as_ref(), local_db(&state)?, id, batch)
+    let policy = reconcile::Policy::from_config(&config);
+    land(
+        state.db.as_ref(),
+        local_db(&state)?,
+        id,
+        batch,
+        &policy,
+        &config,
+    )
 }
 
-/// 测连一个源（adapter 存在时）；配置错误也按 `qs.source_test.v1` 结构化返回。
+/// 测连一个源：配置错误也按 `qs.source_test.v1` 结构化返回。
 pub fn test_source(shared: &Shared, id: &str) -> Result<Value, PollError> {
-    let (source, data_dir) = {
+    let snapshot = {
         let state = lock(shared)?;
-        let local = local_db(&state)?;
-        let Some(source) = store_sources::get(local, id).map_err(PollError::Store)? else {
-            return Err(PollError::NotFound(id.to_owned()));
-        };
-        (source, data_dir_of(&state))
+        snapshot(&state, id)?
     };
-    let kind = source["kind"].as_str().unwrap_or_default();
-    if qs_integrations::adapter_for(kind).is_none() {
-        return Err(PollError::NoAdapter(kind.to_owned()));
-    }
-
-    let credential = credential_for(&data_dir, id)?;
-    let config = {
-        let state = lock(shared)?;
-        merge_common(local_db(&state)?, &source)?
+    let data_dir = snapshot.data_dir.clone();
+    let catalog = ints::catalog(&data_dir);
+    let Some(plugin) = ints::plugin_for(&catalog, &snapshot.source) else {
+        // 无插件的源沿用旧 v1 语义：push 校验配置/凭据，其余报 not_implemented。
+        let kind = snapshot.source["kind"].as_str().unwrap_or_default();
+        if kind != "push" {
+            if matches!(kind, "poll" | "cron") {
+                return Ok(TestOutcome::failed(
+                    0,
+                    AdapterError {
+                        kind: FailureKind::NotImplemented,
+                        message: format!("kind {kind} 没有轮询实现"),
+                    },
+                )
+                .to_json());
+            }
+            return Err(PollError::NoAdapter(kind.to_owned()));
+        }
+        let schema = snapshot.source["config_schema"].clone();
+        if let Err(error) =
+            qs_integrations::schema::validate_config(&schema, &snapshot.source["config"])
+        {
+            return Ok(TestOutcome::failed(0, error).to_json());
+        }
+        let credential = credential_for(&data_dir, id)?.unwrap_or_else(|| json!({}));
+        let missing = required_secrets(&schema)
+            .into_iter()
+            .find(|name| credential.get(name).is_none_or(Value::is_null));
+        if let Some(name) = missing {
+            return Ok(TestOutcome::failed(
+                0,
+                AdapterError::needs_auth(format!("缺少凭据：{name}")),
+            )
+            .to_json());
+        }
+        let _ = &snapshot;
+        return Ok(TestOutcome::ok(0, "接收型数据源，无需主动拉取").to_json());
     };
-    let outcome = match SourceSession::new(kind, config, credential) {
-        Ok(session) => session.test_connection(),
-        // 配置本身不合法：仍返回结构化测连结果（ok=false），而不是 HTTP 错误。
-        Err(error) => TestOutcome::failed(0, error),
+    let machine = ints::machine_values(&ints::load_machine(&data_dir), id);
+    let config = ints::effective_config(plugin, &snapshot.source, &snapshot.common, &machine);
+    let outcome = match credential_for(&data_dir, id).and_then(|credential| {
+        ints::credentials(plugin, credential.as_ref(), &machine).map_err(PollError::Config)
+    }) {
+        Ok(credentials) => plugin.test_connection(&config, credentials.as_ref()),
+        Err(error) => TestOutcome::failed(0, AdapterError::config(format!("{error:?}"))),
     };
-
     let state = lock(shared)?;
     store_sources::set_status(
         local_db(&state)?,
         id,
-        &test_status(&outcome, &source["status"]),
+        &test_status(&outcome, &snapshot.source["status"]),
     )
     .map_err(PollError::Store)?;
     Ok(outcome.to_json())
 }
 
-/// 后台轮询用：不依赖 `Shared`，由调用方持有自己的 `qs.db` / `local.db` 连接。
+/// schema 里声明的必填 x-secret 键（无插件源测连用：缺了报 needs_auth）。
+fn required_secrets(schema: &Value) -> Vec<String> {
+    let Some(properties) = schema["properties"].as_object() else {
+        return Vec::new();
+    };
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    properties
+        .iter()
+        .filter(|(name, property)| {
+            property["x-secret"].as_bool().unwrap_or(false) && required.contains(&name.as_str())
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// 后台轮询用：不依赖 `Shared`，由调用方持有自己的连接。
 pub fn poll_once(db: &Db, local: &Db, data_dir: &Path, id: &str) -> Result<Value, PollError> {
     let Some((source, cursor)) = fetch(local, id)? else {
         return Err(PollError::NotFound(id.to_owned()));
     };
-    let credential = credential_for(data_dir, id)?;
-    let merged = merge_common(local, &source)?;
-    let source = source_with_config(source, merged);
-    let batch = match run_adapter(&source, credential, cursor.as_deref()) {
+    let common = common_config(local)?;
+    let catalog = ints::catalog(data_dir);
+    let Some(plugin) = ints::plugin_for(&catalog, &source) else {
+        return Err(PollError::NoAdapter(
+            source["kind"].as_str().unwrap_or_default().to_owned(),
+        ));
+    };
+    let machine = ints::machine_values(&ints::load_machine(data_dir), id);
+    let config = ints::effective_config(plugin, &source, &common, &machine);
+    let credential_file = credential_for(data_dir, id)?;
+    let credentials = ints::credentials(plugin, credential_file.as_ref(), &machine)?;
+    let batch = match plugin.poll(&config, credentials.as_ref(), cursor.as_deref()) {
         Ok(batch) => batch,
-        Err(PollError::Adapter(error)) => {
+        Err(error) => {
             record_failure(local, id, &error)?;
             return Err(PollError::Adapter(error));
         }
-        Err(other) => return Err(other),
     };
-    land(Some(db), local, id, batch)
+    let policy = reconcile::Policy::from_config(&config);
+    land(Some(db), local, id, batch, &policy, &config)
 }
 
-/// 后台轮询一轮：所有 `enabled`、kind 有 adapter、且已有 cursor 的源（ADR-0016 可选能力）。
-///
-/// 只续跑「用户已首轮拉过」的源，避免后台线程擅自发起首次全量拉取。
+/// 后台轮询一轮：enabled、有插件、且已有 cursor 的源（ADR-0016 可选能力）。
 pub fn poll_enabled_once(
     db: &Db,
     local: &Db,
@@ -159,14 +242,11 @@ pub fn poll_enabled_once(
     let Ok(sources) = store_sources::list(local) else {
         return Vec::new();
     };
+    let catalog = ints::catalog(data_dir);
     let ids: Vec<String> = sources
         .iter()
         .filter(|source| source["enabled"].as_bool().unwrap_or(false))
-        .filter(|source| {
-            source["kind"]
-                .as_str()
-                .is_some_and(|kind| qs_integrations::adapter_for(kind).is_some())
-        })
+        .filter(|source| ints::plugin_for(&catalog, source).is_some())
         .filter_map(|source| source["id"].as_str().map(str::to_owned))
         .filter(|id| matches!(store_ingest::read_cursor(local, id), Ok(Some(_))))
         .collect();
@@ -180,30 +260,26 @@ pub fn poll_enabled_once(
 
 // ---------- 内部步骤 ----------
 
-/// 集成通用配置（ADR-0020）：fetch 前并进源配置——adapter 仍只看一份完整配置。
-///
-/// 源的显式值优先；通用段没配的键回落到 adapter 自己的默认值。
-fn merge_common(local: &Db, source: &Value) -> Result<Value, PollError> {
-    let common = store_settings::get(local)
+fn snapshot(state: &StubState, id: &str) -> Result<Snapshot, PollError> {
+    let local = local_db(state)?;
+    let Some((source, cursor)) = fetch(local, id)? else {
+        return Err(PollError::NotFound(id.to_owned()));
+    };
+    Ok(Snapshot {
+        source,
+        cursor,
+        common: common_config(local)?,
+        data_dir: data_dir_of(state),
+    })
+}
+
+/// 集成通用配置（ADR-0020）：`x-common` 声明的键在合成时上提，这里只读库。
+fn common_config(local: &Db) -> Result<Value, PollError> {
+    Ok(store_settings::get(local)
         .map_err(PollError::Store)?
-        .integration_common;
-    let kind = source["kind"].as_str().unwrap_or_default();
-    Ok(qs_integrations::config::merge_common(
-        kind,
-        &source["config"],
-        &common,
-    ))
+        .integration_common)
 }
 
-/// 用合并后的配置替换源快照里的 `config`（其余字段不动）。
-fn source_with_config(mut source: Value, config: Value) -> Value {
-    if let Some(object) = source.as_object_mut() {
-        object.insert("config".to_owned(), config);
-    }
-    source
-}
-
-/// 读源 + 游标（`None` = 源不存在）。
 fn fetch(local: &Db, id: &str) -> Result<Option<(Value, Option<String>)>, PollError> {
     let Some(source) = store_sources::get(local, id).map_err(PollError::Store)? else {
         return Ok(None);
@@ -212,41 +288,24 @@ fn fetch(local: &Db, id: &str) -> Result<Option<(Value, Option<String>)>, PollEr
     Ok(Some((source, cursor)))
 }
 
-/// 读凭据 JSON：`sources::create/update` 把凭据写在 `<data_dir>/creds/<id>.json`（0600）。
+/// 读凭据 JSON（v1 文件；机器层由 [`ints::credentials`] 合并）。
 fn credential_for(data_dir: &Path, id: &str) -> Result<Option<Value>, PollError> {
-    let path = store_sources::creds_dir(data_dir).join(format!("{id}.json"));
-    match fs::read_to_string(&path) {
-        Ok(body) => serde_json::from_str(&body).map(Some).map_err(|_| {
-            PollError::Internal(format!(
-                "credential file is not valid JSON: {}",
-                path.display()
-            ))
-        }),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(PollError::Store(StoreError::Io(error))),
+    match store_sources::read_credential(data_dir, id) {
+        Ok(credential) => Ok(credential),
+        Err(StoreError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(PollError::Store(error)),
     }
 }
 
-/// 绑定 adapter 并拉一页（无锁段；网络调用都在这里）。
-fn run_adapter(
-    source: &Value,
-    credential: Option<Value>,
-    cursor: Option<&str>,
-) -> Result<PollBatch, PollError> {
-    let kind = source["kind"].as_str().unwrap_or_default();
-    if qs_integrations::adapter_for(kind).is_none() {
-        return Err(PollError::NoAdapter(kind.to_owned()));
-    }
-    let session = SourceSession::new(kind, source["config"].clone(), credential)
-        .map_err(PollError::Adapter)?;
-    session.poll(cursor).map_err(PollError::Adapter)
-}
-
-/// 把一页写入：空批次（push-only）只记状态；否则组装 ingest 请求走统一落库。
-///
-/// `db = None` 只允许 push-only（没有 items/dropped）：契约桩模式没有 qs.db，但要让
-/// 「push-only poll」正例可断言。
-fn land(db: Option<&Db>, local: &Db, id: &str, batch: PollBatch) -> Result<Value, PollError> {
+/// 把一页写入：ingest 落库 → 外部终态按规则回写；空批次（push-only）只记状态。
+fn land(
+    db: Option<&Db>,
+    local: &Db,
+    id: &str,
+    batch: PollBatch,
+    policy: &reconcile::Policy,
+    config: &Config,
+) -> Result<Value, PollError> {
     let has_items = !batch.items.is_empty() || !batch.dropped.is_empty();
     let outcome = if has_items {
         let Some(db) = db else {
@@ -266,6 +325,34 @@ fn land(db: Option<&Db>, local: &Db, id: &str, batch: PollBatch) -> Result<Value
         None
     };
 
+    // 外部终态 → 本地任务（幂等；规则在 reconcile 里，按源配置决定 suggest/complete/ignore）。
+    // 对账写的是 qs.db（tasks/external_links/reconciliations），必须传领域库；单条失败只记录，
+    // 不让整个 poll 失败（ingest 已提交、cursor 已写，失败重试反而会重复拉取）。
+    let mut reconciled = Vec::new();
+    let mut reconcile_errors = Vec::new();
+    if let Some(db) = db {
+        for item in &batch.items {
+            let state = item.state.as_deref().unwrap_or_default();
+            if state != "closed" && state != "cancelled" {
+                continue;
+            }
+            match reconcile::apply(
+                db,
+                "server",
+                id,
+                &item.external_id,
+                state,
+                item.status.as_deref(),
+                item.source_updated_at.as_deref(),
+                policy,
+            ) {
+                Ok(value) => reconciled.push(value),
+                Err(error) => reconcile_errors
+                    .push(json!({ "external_id": item.external_id, "error": error.to_string() })),
+            }
+        }
+    }
+
     let now = qs_core::now_ts();
     let status = json!({
         "state": "ok",
@@ -284,9 +371,6 @@ fn land(db: Option<&Db>, local: &Db, id: &str, batch: PollBatch) -> Result<Value
             batch.next_cursor.clone(),
             outcome.cursor_saved,
         ),
-        // 空批次：可能是 push-only（无 cursor，原因在 note），也可能是 pull adapter
-        // 本轮确实没有新条目（有 cursor）。后者也要落 cursor，否则后台轮询
-        // （`poll_enabled_once` 只续跑已有 cursor 的源）永远不会接上。
         None => {
             let saved = match batch.next_cursor.as_deref() {
                 Some(cursor) => {
@@ -297,6 +381,7 @@ fn land(db: Option<&Db>, local: &Db, id: &str, batch: PollBatch) -> Result<Value
             (0, 0, batch.dropped.len(), batch.next_cursor.clone(), saved)
         }
     };
+    let reconcile_mode = config["reconcile_mode"].as_str().unwrap_or("suggest");
     Ok(json!({
         "version": "qs.source_poll.v1",
         "source_id": id,
@@ -305,13 +390,14 @@ fn land(db: Option<&Db>, local: &Db, id: &str, batch: PollBatch) -> Result<Value
         "dropped": dropped,
         "next_cursor": next_cursor,
         "cursor_saved": cursor_saved,
+        "reconciled": reconciled,
+        "reconcile_errors": reconcile_errors,
+        "reconcile_mode": reconcile_mode,
         "note": batch.note,
     }))
 }
 
 /// 失败状态：`state` 用 ADR-0012 口径，`error.code` 用 ADR-0011 更细的错误码。
-///
-/// `last_polled_at` 记「最近一次尝试」（失败也算），GUI 的「上次拉取」才能反映失败轮次。
 fn failure_status(error: &AdapterError, previous: &Value) -> Value {
     let now = qs_core::now_ts();
     json!({
@@ -326,59 +412,55 @@ fn failure_status(error: &AdapterError, previous: &Value) -> Value {
     })
 }
 
-/// 测连状态：成功刷新 `last_success_at`；失败保留上次成功时间。
 fn test_status(outcome: &TestOutcome, previous: &Value) -> Value {
     let now = qs_core::now_ts();
-    match outcome.kind {
-        None => json!({
-            "state": "ok",
-            "last_error": Value::Null,
-            "last_checked_at": now,
-            "last_success_at": now,
-        }),
-        Some(kind) => json!({
-            "state": kind.as_str(),
-            "last_error": {
-                "code": kind.error_code(),
-                "message": outcome.detail,
-            },
-            "last_checked_at": now,
-            "last_success_at": previous["last_success_at"].clone(),
-        }),
-    }
+    let (state, error) = match outcome.kind {
+        None => ("ok", Value::Null),
+        Some(kind) => (
+            kind.as_str(),
+            json!({ "code": kind.error_code(), "message": outcome.detail }),
+        ),
+    };
+    json!({
+        "state": state,
+        "last_error": error,
+        "last_checked_at": now,
+        "last_success_at": if state == "ok" { json!(now) } else { previous["last_success_at"].clone() },
+        "last_polled_at": previous["last_polled_at"].clone(),
+        "last_test_at": now,
+    })
 }
 
 fn record_failure(local: &Db, id: &str, error: &AdapterError) -> Result<(), PollError> {
     let previous = store_sources::get(local, id)
         .map_err(PollError::Store)?
-        .unwrap_or(Value::Null);
+        .map(|source| source["status"].clone())
+        .unwrap_or_else(|| json!({}));
     store_sources::set_status(local, id, &failure_status(error, &previous))
         .map_err(PollError::Store)
-}
-
-fn adapter_error_to_qs(error: AdapterError) -> QsError {
-    let code = match error.kind {
-        FailureKind::Retryable => ErrorCode::InternalError,
-        FailureKind::Config => ErrorCode::InvalidConfig,
-        FailureKind::NeedsAuth => ErrorCode::Unauthorized,
-        FailureKind::NotImplemented => ErrorCode::NotImplemented,
-    };
-    QsError::with_details(
-        code,
-        error.message,
-        json!({ "state": error.kind.as_str(), "code": error.kind.error_code() }),
-    )
 }
 
 fn lock(shared: &Shared) -> Result<std::sync::MutexGuard<'_, StubState>, PollError> {
     shared
         .lock()
-        .map_err(|_| PollError::Internal("stub state poisoned".to_owned()))
+        .map_err(|_| PollError::Internal("state lock poisoned".to_owned()))
 }
 
 fn local_db(state: &StubState) -> Result<&Db, PollError> {
-    state
-        .local_db
-        .as_ref()
-        .ok_or_else(|| PollError::Internal("poll requires a real local database".to_owned()))
+    state.local_db.as_ref().ok_or_else(|| {
+        PollError::Internal("integration registry requires a real database".to_owned())
+    })
 }
+
+fn adapter_error_to_qs(error: AdapterError) -> QsError {
+    let code = match error.kind {
+        FailureKind::Config => ErrorCode::InvalidConfig,
+        FailureKind::NeedsAuth => ErrorCode::Unauthorized,
+        FailureKind::Retryable => ErrorCode::InternalError,
+        FailureKind::NotImplemented => ErrorCode::NotImplemented,
+    };
+    QsError::with_details(code, error.message, json!({ "state": error.kind.as_str() }))
+}
+
+#[allow(dead_code)]
+fn unused(_: &Credentials) {}

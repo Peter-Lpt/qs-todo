@@ -1,0 +1,70 @@
+{
+  "type": "object",
+  "properties": {
+    "base_url": {
+      "type": "string",
+      "title": "GitLab 地址",
+      "description": "实例根地址，例如 https://gitlab.example.com（不要带 /api/v4）"
+    },
+    "project_id": {
+      "type": "string",
+      "title": "项目",
+      "description": "项目数字 id 或 URL 编码前的 group/project 路径"
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "opened",
+        "closed",
+        "all"
+      ],
+      "default": "opened",
+      "title": "状态",
+      "description": "只拉指定状态的 issue"
+    },
+    "per_page": {
+      "type": "integer",
+      "default": 100,
+      "title": "每页条数",
+      "description": "GitLab 单页上限 100"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "default": 10000,
+      "title": "超时（毫秒）",
+      "description": "单次请求超时，夹到 [100, 30000]",
+      "x-common": true
+    },
+    "token": {
+      "type": "string",
+      "x-secret": true,
+      "title": "Access Token",
+      "description": "read_api 权限的 Personal/Project access token；只存凭据文件，不进配置"
+    },
+    "reconcile_mode": {
+      "type": "string",
+      "description": "外部对象关闭后如何处理本地任务：suggest=只记录建议；complete=自动完成；ignore=忽略",
+      "enum": [
+        "suggest",
+        "complete",
+        "ignore"
+      ],
+      "default": "suggest"
+    },
+    "reconcile_guard": {
+      "type": "string",
+      "description": "写回守护：user_modified=上次同步后任务被手动改过就跳过；none=不守护",
+      "enum": [
+        "user_modified",
+        "none"
+      ],
+      "default": "user_modified"
+    }
+  },
+  "required": [
+    "base_url",
+    "project_id",
+    "token"
+  ],
+  "x-allow-unknown": true
+}

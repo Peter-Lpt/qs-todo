@@ -13,6 +13,7 @@ pub mod ingest;
 pub mod migrate;
 pub mod mutation;
 pub mod query;
+pub mod reconcile;
 pub mod settings;
 pub mod sources;
 pub mod subscriptions;

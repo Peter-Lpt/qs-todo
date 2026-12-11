@@ -32,6 +32,8 @@ enum Update {
     Executions(Box<ExecSnapshot>),
     Inbox(Box<InboxSnapshot>),
     Summary(Box<SummaryStats>),
+    /// 看板统计：90 天窗口（今日页 4 格数字用）。
+    Board(Box<SummaryStats>),
     Sources(Vec<SourceItem>),
     /// 内置集成模板目录 + 通用配置 schema（新建集成 / 通用配置区用）。
     Integrations(crate::client::IntegrationsCatalog),
@@ -788,6 +790,8 @@ pub struct GuiApp {
     /// 回收站里点了「彻底删除」待二次确认的任务 id。
     trash_confirm: Option<String>,
     summary: Option<SummaryStats>,
+    /// 90 天窗口的日报统计（今日页看板）。
+    board: Option<SummaryStats>,
     error: Option<String>,
     search: String,
     draft: String,
@@ -808,6 +812,12 @@ pub struct GuiApp {
     flat_order: Vec<String>,
     /// 行内标签编辑是否作用于整个多选（`L` 在多选时置真）。
     tag_batch: bool,
+    /// 今日页完成时间线：今天分节是否展开全部（默认只显示前 10 条）。
+    done_today_expanded: bool,
+    /// 今日页完成时间线：昨天分节是否展开。
+    done_yesterday_open: bool,
+    /// 多选批量条：`Some` = 正在输入要追加到整批的标签。
+    batch_tags: Option<String>,
     /// 行内标签输入框的上帧矩形：点在这个矩形外就收起（Esc 之外的显式取消）。
     tag_edit_rect: Option<Rect>,
     /// 本会话已见过的收件箱 id：只对「刷出来的新消息」自动建待办，首帧不补历史。
@@ -911,6 +921,7 @@ impl GuiApp {
             trash: TrashSnapshot::default(),
             trash_confirm: None,
             summary: None,
+            board: None,
             error: None,
             search: String::new(),
             draft: String::new(),
@@ -924,6 +935,9 @@ impl GuiApp {
             multi: BTreeSet::new(),
             flat_order: Vec::new(),
             tag_batch: false,
+            done_today_expanded: false,
+            done_yesterday_open: false,
+            batch_tags: None,
             tag_edit_rect: None,
             inbox_seen: None,
             adopt_display_order: false,
@@ -1002,6 +1016,14 @@ impl GuiApp {
         {
             app.float.capture_open = true;
         }
+        // 截图核对用：QS_UI_HEADLESS_TRIAGE=1 让悬浮窗直接停在「待分诊」视图。
+        if float
+            && std::env::var("QS_UI_HEADLESS_TRIAGE")
+                .map(|value| value.trim() == "1")
+                .unwrap_or(false)
+        {
+            app.float.triage_only = true;
+        }
         // 截图核对用：QS_UI_HEADLESS_FILTER=triage 直接切到「待分诊」页签（其它值 = 全部）。
         if std::env::var("QS_UI_HEADLESS_FILTER")
             .map(|value| value.trim() == "triage")
@@ -1035,6 +1057,24 @@ impl GuiApp {
                     app.creating = Some(NewForm::from_template(template));
                 }
                 None => {}
+            }
+        }
+        // 截图核对用：QS_UI_HEADLESS_SELECT=N 选中前 N 条未完成并展开批量条。
+        if let Ok(value) = std::env::var("QS_UI_HEADLESS_SELECT") {
+            let count: usize = value.trim().parse().unwrap_or(0);
+            if count > 1
+                && let Some(snapshot) = app.snapshot.as_ref()
+            {
+                let ids: Vec<String> = snapshot
+                    .items
+                    .iter()
+                    .filter(|item| item.status != "done")
+                    .take(count)
+                    .map(|item| item.id.clone())
+                    .collect();
+                app.selected = ids.first().cloned();
+                app.multi = ids.iter().cloned().collect();
+                app.batch_tags = Some(String::new());
             }
         }
         if detail && let Some(item) = app.snapshot.as_ref().and_then(|s| s.items.first()).cloned() {
@@ -1084,6 +1124,10 @@ impl GuiApp {
         self.executions = client.executions().ok();
         self.inbox = client.inbox().ok();
         self.summary = client.summary_stats().ok();
+        // 看板按本地日界取，和完成时间线同一口径（ADR-0028）。
+        self.board = client
+            .summary_stats_days_tz(90, local_offset_minutes())
+            .ok();
         self.trash = client.trash().unwrap_or_default();
         if let Ok(chain) = client.chain("limit=200") {
             self.chain.on_chain(chain);
@@ -1183,6 +1227,30 @@ impl GuiApp {
             .map(|snapshot| {
                 snapshot
                     .items
+                    .iter()
+                    .filter(|item| {
+                        let tag_matches = self
+                            .tag_filter
+                            .as_ref()
+                            .is_none_or(|tag| item.tags.iter().any(|item_tag| item_tag == tag));
+                        self.filter.accepts(item)
+                            && tag_matches
+                            && (needle.is_empty() || item.title.to_lowercase().contains(&needle))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 今日页完成时间线用的已完成任务（与主列表同一套搜索/标签/分组筛选）。
+    fn visible_done(&self) -> Vec<TaskItem> {
+        let needle = self.search.trim().to_lowercase();
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .done_history
                     .iter()
                     .filter(|item| {
                         let tag_matches = self
@@ -1628,7 +1696,7 @@ impl GuiApp {
                     {
                         ui.toast("打开原文失败（链接无效或浏览器不可用）");
                     }
-                    if ui.button("转今日").small().primary().clicked() {
+                    if ui.button("转今日").small().link().clicked() {
                         self.mark_triage_optimistic(&item.id);
                         actions.push(Action::Chain(self.inbox_todo_intent(item)));
                     }
@@ -1780,25 +1848,26 @@ impl GuiApp {
             self.tag_edit_rect = None;
         }
         let items = self.visible_items();
-        let today = Date::today();
-        let todo = items.iter().filter(|item| item.status != "done").count();
-        let overdue = items
+        // 已完成不再混在列表里：主列表只留未完成，完成项去底部时间线（ADR-0028）。
+        let todo_items: Vec<TaskItem> = items
             .iter()
             .filter(|item| item.status != "done")
+            .cloned()
+            .collect();
+        let done_items = self.visible_done();
+        let today = Date::today();
+        let todo = todo_items.len();
+        let executing = self.running_count();
+        let done_today = done_items
+            .iter()
             .filter(|item| {
-                matches!(
-                    due_bucket(item.due_at.as_deref(), today),
-                    DueBucket::Overdue(_)
-                )
+                done_local_time(item.completed_at.as_deref()).is_some_and(|(d, _)| d == today)
             })
             .count();
-        let executing = self.running_count();
-        let done = items.iter().filter(|item| item.status == "done").count();
         let subtitle = format!(
-            "{} · {} 条待办，{} 条超期 · {} 个执行中",
+            "{} · {} 条待办 · {} 个执行中",
             date_label(today),
             todo,
-            overdue,
             executing
         );
 
@@ -1813,7 +1882,7 @@ impl GuiApp {
         let mut reordered = false;
         // 列表按「第一个标签」分组（无标签进未分类）。这就是列表内分组：
         // 不再按截止分「超期/今日/无截止」三桶（无截止桶是上一版被点名去掉的）。
-        let mut groups = group_by_tag(items.clone());
+        let mut groups = group_by_tag(todo_items.clone());
         // 排序模式只换展示顺序，不动 `tasks.sort`；切回手动时再把当前顺序整段写回（见下）。
         let sort_by_time = self.settings.sort_mode;
         if sort_by_time.by_time() {
@@ -1891,11 +1960,12 @@ impl GuiApp {
                                 Self::page_foot(
                                     ui,
                                     &format!("待分诊 {} 条", self.pending_triage_count()),
-                                    "点「转今日」进列表 · 点「无效」丢掉 · 处理完自动消失",
+                                    "点「转今日」进列表 · 点 × 判无效 · 处理完自动消失",
                                 );
                             } else {
                                 // 常驻快速添加：回车即建、不弹窗、不问截止（默认无截止）。
                                 self.quick_add_row(ui, &mut actions);
+                                self.batch_bar(ui, &mut actions);
                                 self.focus_card(ui);
                                 if !drag {
                                     ui.text("搜索或标签筛选时暂不支持拖拽排序")
@@ -1903,11 +1973,13 @@ impl GuiApp {
                                         .text_color(theme::text3());
                                 }
                                 reordered = self.tag_groups(ui, &mut groups, drag, &mut actions);
+                                self.done_timeline(ui, &done_items, &mut actions);
                                 self.undo_strip(ui, &mut actions);
+                                self.today_board(ui);
                                 Self::page_foot(
                                     ui,
-                                    &format!("今天已完成 {done} · 待办 {}", self.todo_count()),
-                                    "↑↓ 选择 · Enter 详情 · Space 完成 · E 标题 · L 标签 · ⌫ 删除 · ⌘Z 撤销",
+                                    &format!("今天已完成 {done_today} · 待办 {}", self.todo_count()),
+                                    "⇧连选/⌘点选 · ⌘A 全选 · L 标签 · Space 完成 · ⌫ 删除 · ⌘Z 撤销",
                                 );
                             }
                         });
@@ -1948,9 +2020,207 @@ impl GuiApp {
             self.commit_order(&mut ids, &mut actions);
         }
 
-        self.handle_keys(ui, &items, &mut actions);
+        self.handle_keys(ui, &todo_items, &mut actions);
         for action in actions {
             self.send(action);
+        }
+    }
+
+    /// 今日页「已完成」时间线（ADR-0028）：今天分节默认前 10 条、可展开；昨天可折叠展开；
+    /// 更早只给一行入口，点击去数据页。完成时间按本地时区显示，不做事件计数。
+    fn done_timeline(&mut self, ui: &mut Ui<'_>, done: &[TaskItem], actions: &mut Vec<Action>) {
+        if done.is_empty() {
+            return;
+        }
+        let today = Date::today();
+        let yesterday = today.add_days(-1);
+        let mut today_rows: Vec<&TaskItem> = Vec::new();
+        let mut yesterday_rows: Vec<&TaskItem> = Vec::new();
+        let mut older_rows: Vec<&TaskItem> = Vec::new();
+        for item in done {
+            match done_local_time(item.completed_at.as_deref()).map(|(date, _)| date) {
+                Some(date) if date == today => today_rows.push(item),
+                Some(date) if date == yesterday => yesterday_rows.push(item),
+                _ => older_rows.push(item),
+            }
+        }
+        if today_rows.is_empty() && yesterday_rows.is_empty() && older_rows.is_empty() {
+            return;
+        }
+        let mut toggle_today = false;
+        let mut toggle_yesterday = false;
+        let mut open_monitor = false;
+        ui.container(Style::column().w_fill().pt(16.0).gap(1.0))
+            .children(|ui| {
+                ui.container(Style::row().w_fill().h(1.0).bg(theme::line()));
+                ui.row()
+                    .w_fill()
+                    .pt(8.0)
+                    .pb(2.0)
+                    .px(8.0)
+                    .items_center()
+                    .gap(8.0)
+                    .children(|ui| {
+                        ui_kit::section_label(ui, "已完成");
+                        let mut hint = Vec::new();
+                        if !today_rows.is_empty() {
+                            hint.push(format!("今天 {}", today_rows.len()));
+                        }
+                        if !yesterday_rows.is_empty() {
+                            hint.push(format!("昨天 {}", yesterday_rows.len()));
+                        }
+                        if !older_rows.is_empty() {
+                            // 只报已加载条数；被 60 条上限截断时用 `N+` 提示还有更多。
+                            let truncated = self.snapshot.as_ref().is_some_and(|snapshot| {
+                                snapshot.done_total > snapshot.done_history.len()
+                            });
+                            hint.push(if truncated {
+                                format!("更早 {}+", older_rows.len())
+                            } else {
+                                format!("更早 {}", older_rows.len())
+                            });
+                        }
+                        ui.text(hint.join(" · "))
+                            .text_size(10.5)
+                            .text_color(theme::text3());
+                    });
+                // 今天：默认 10 条，超出给「今天还有 N 条」。
+                if !today_rows.is_empty() {
+                    let head = done_day_head(
+                        ui,
+                        "今天",
+                        &iso_date(today),
+                        today_rows.len(),
+                        self.done_today_expanded,
+                    );
+                    if self.done_today_expanded && head.clicked() {
+                        toggle_today = true;
+                    }
+                    let limit = if self.done_today_expanded {
+                        today_rows.len()
+                    } else {
+                        today_rows.len().min(10)
+                    };
+                    for item in today_rows.iter().take(limit) {
+                        done_history_row(ui, item, actions);
+                    }
+                    if today_rows.len() > limit {
+                        let rest = today_rows.len() - limit;
+                        let (_, response) = ui
+                            .row()
+                            .w_fill()
+                            .h(26.0)
+                            .px(8.0)
+                            .gap(6.0)
+                            .items_center()
+                            .rounded(6.0)
+                            .hover(|style| style.bg(theme::hover()))
+                            .children_with_response(|ui| {
+                                ui.text(format!("今天还有 {rest} 条"))
+                                    .text_size(10.5)
+                                    .text_color(theme::accent());
+                            });
+                        if response.hovered() {
+                            ui.set_cursor(cpui::CursorIcon::Pointer);
+                        }
+                        toggle_today = response.clicked();
+                    }
+                }
+                // 昨天：默认折叠一行；点开按时间线列出。
+                if !yesterday_rows.is_empty() {
+                    if self.done_yesterday_open {
+                        let head = done_day_head(
+                            ui,
+                            "昨天",
+                            &iso_date(yesterday),
+                            yesterday_rows.len(),
+                            true,
+                        );
+                        if head.clicked() {
+                            toggle_yesterday = true;
+                        }
+                        for item in &yesterday_rows {
+                            done_history_row(ui, item, actions);
+                        }
+                    } else {
+                        let response = done_fold_row(
+                            ui,
+                            &format!(
+                                "昨天 · {} · {} 条",
+                                short_date(yesterday),
+                                yesterday_rows.len()
+                            ),
+                        );
+                        toggle_yesterday = response.clicked();
+                    }
+                }
+                // 更早：只给入口，历史去数据页（不在今日页继续铺开）。
+                if !older_rows.is_empty() {
+                    let label = format!("更早 · {} 条 · 去数据页", older_rows.len());
+                    let response = done_fold_row(ui, &label);
+                    open_monitor = response.clicked();
+                }
+            });
+        if toggle_today {
+            self.done_today_expanded = !self.done_today_expanded;
+        }
+        if toggle_yesterday {
+            self.done_yesterday_open = !self.done_yesterday_open;
+        }
+        if open_monitor {
+            self.page = Page::Monitor;
+        }
+    }
+
+    /// 今日页底部「轻看板」：4 个完成数 + 待办/超期，纯数字不画图；整条点击去数据页。
+    ///
+    /// 取数：`/v1/views/summary-stats?days=90`（UTC 日界，含同步自动完成）；空态不占高度。
+    fn today_board(&mut self, ui: &mut Ui<'_>) {
+        let Some(stats) = self.board.as_ref() else {
+            return;
+        };
+        let today = stats.days.first().map_or(0, |day| day.done);
+        let yesterday = stats.days.get(1).map_or(0, |day| day.done);
+        let week: u64 = stats.days.iter().take(7).map(|day| day.done).sum();
+        let quarter: u64 = stats.days.iter().map(|day| day.done).sum();
+        let (todo, overdue) = (stats.todo, stats.overdue);
+        let empty = today + yesterday + week + quarter == 0;
+        let mut open_monitor = false;
+        ui.container(Style::column().w_fill().pt(10.0).gap(6.0))
+            .children(|ui| {
+                ui.container(Style::row().w_fill().h(1.0).bg(theme::line()));
+                let (_, response) = ui
+                    .row()
+                    .w_fill()
+                    .px(6.0)
+                    .py(5.0)
+                    .rounded(6.0)
+                    .items_center()
+                    .gap(22.0)
+                    .hover(|style| style.bg(theme::hover()))
+                    .children_with_response(|ui| {
+                        if empty {
+                            ui.text("还没有完成记录，完成第一个任务后这里会出现统计")
+                                .text_size(11.5)
+                                .text_color(theme::text3());
+                            return;
+                        }
+                        board_stat(ui, "今日完成", &today.to_string());
+                        board_stat(ui, "昨日完成", &yesterday.to_string());
+                        board_stat(ui, "本周完成", &week.to_string());
+                        board_stat(ui, "本季完成", &quarter.to_string());
+                        ui.text(format!("待办 {todo} · 超期 {overdue}"))
+                            .text_size(11.0)
+                            .text_color(theme::text3());
+                    });
+                // 单条可点：整行进数据页看趋势；空态也可点（去数据页看说明）。
+                open_monitor = response.clicked();
+                if response.hovered() {
+                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                }
+            });
+        if open_monitor {
+            self.page = Page::Monitor;
         }
     }
 
@@ -2485,7 +2755,6 @@ impl GuiApp {
             .as_ref()
             .is_some_and(|edit| edit.id == item.id);
         let bucket = due_bucket(item.due_at.as_deref(), Date::today());
-        let overdue = matches!(bucket, DueBucket::Overdue(_));
         let mut checked = done;
         let mut start_edit = false;
         let mut submit_title = false;
@@ -2507,6 +2776,24 @@ impl GuiApp {
             .when(dragging_self, |style| style.bg(theme::hover()))
             .hover(|style| style.bg(theme::row_hover()))
             .children_with_response(|ui| {
+                // 行首拖拽把手（Element-UI 风格）：手动排序时显示，hover 有底色和抓手光标；
+                // 实际拖拽仍由整行 drag_source 负责，图标只是可见提示（不再用 ↑/↓ 按钮）。
+                if !self.settings.sort_mode.by_time() {
+                    let (_, handle) = ui
+                        .container(Style::row().w(14.0).h(20.0).rounded(4.0).center())
+                        .hover(|style| style.bg(theme::hover()))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::GripVertical)
+                                .size(12.0)
+                                .text_color(theme::text3());
+                        });
+                    if handle.hovered() {
+                        ui.set_cursor(cpui::CursorIcon::Grab);
+                    }
+                } else {
+                    // 时间排序下行首留同样宽的槽位，切换排序时标题不横跳。
+                    ui.container(Style::row().w(14.0).h(20.0));
+                }
                 if ui.checkbox(&mut checked, "").changed() {
                     actions.push(if checked {
                         Action::Complete(item.id.clone())
@@ -2578,9 +2865,6 @@ impl GuiApp {
                 if item.executing {
                     ui_kit::chip(ui, "运行中", theme::green(), theme::green_bg());
                 }
-                if let DueBucket::Overdue(days) = bucket {
-                    ui_kit::chip(ui, &format!("超期{days}d"), theme::red(), theme::red_bg());
-                }
                 if item.group_id.is_some() {
                     ui_kit::chip(ui, "分组", theme::purple(), theme::purple_bg());
                 }
@@ -2604,32 +2888,9 @@ impl GuiApp {
                     });
                 ui.text(due_text(bucket))
                     .text_size(11.5)
-                    .text_color(if overdue {
-                        theme::red()
-                    } else {
-                        theme::text2()
-                    })
+                    .text_color(theme::text2())
                     .w(60.0)
                     .text_align(Align::End);
-                // 手动排序：选中行的 ↑/↓；未选中也占同样槽位，切换选中时列表不横跳。
-                if !self.settings.sort_mode.by_time() {
-                    ui.row().gap(0.0).children(|ui| {
-                        if selected {
-                            if ui_kit::icon_button(ui, IconName::ChevronUp, "上移（⌥↑）").clicked()
-                            {
-                                self.move_request = Some((item.id.clone(), -1));
-                            }
-                            if ui_kit::icon_button(ui, IconName::ChevronDown, "下移（⌥↓）")
-                                .clicked()
-                            {
-                                self.move_request = Some((item.id.clone(), 1));
-                            }
-                        } else {
-                            // 与两个 20px 图标按钮等宽的占位。
-                            ui.container(Style::row().w(40.0).h(22.0));
-                        }
-                    });
-                }
                 // 行尾垃圾桶：一点即软删，下方撤销条 + ⌘Z 兜底（不用再走右键+确认框）。
                 if ui_kit::icon_button(ui, IconName::Trash, "删除（⌘Z 可撤销）").clicked()
                 {
@@ -2650,11 +2911,7 @@ impl GuiApp {
             // 双击标题是「就地改名」，不再同时留着抽屉，避免两处输入框抢焦点。
             self.detail = None;
         } else if start_tag_edit {
-            self.tag_edit = Some(TitleEdit {
-                id: item.id.clone(),
-                text: item.tags.join(" "),
-            });
-            self.detail = None;
+            self.begin_tag_edit(item);
         } else if response.clicked() {
             // 普通点 = 单选并开详情；⌘ 点 = 切换多选；⇧ 点 = 锚点到这行整段选。
             let command = ui.input().command;
@@ -2758,6 +3015,102 @@ impl GuiApp {
     }
 
     /// 单字段保存：先乐观合到本地快照，再交给后台；失败由 `Update::TaskFailed` 回滚。
+    /// 多选批量条：已选 N 条时出现，可一次给整批追加标签 / 批量完成 / 取消选择。
+    fn batch_bar(&mut self, ui: &mut Ui<'_>, actions: &mut Vec<Action>) {
+        let ids = self.checked_ids();
+        if ids.len() <= 1 {
+            return;
+        }
+        let mut start_tags = false;
+        let mut submit = false;
+        let mut complete = false;
+        let mut cancel = false;
+        ui.container(
+            Style::row()
+                .w_fill()
+                .h(40.0)
+                .px(10.0)
+                .gap(8.0)
+                .items_center()
+                .rounded(9.0)
+                .bg(theme::accent_weak()),
+        )
+        .children(|ui| {
+            ui.text(format!("已选 {} 条", ids.len()))
+                .text_size(12.0)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::accent());
+            if let Some(buffer) = self.batch_tags.as_mut() {
+                let response = ui
+                    .text_input(buffer)
+                    .small()
+                    .w(260.0)
+                    .placeholder("输入标签，回车追加到整批（空格/逗号分隔）")
+                    .autofocus()
+                    .response();
+                submit = response.submitted();
+                ui.text("Esc 取消")
+                    .text_size(10.0)
+                    .text_color(theme::text3());
+            } else {
+                if ui.button("加标签").small().clicked() {
+                    start_tags = true;
+                }
+                if ui.button("完成").small().ghost().clicked() {
+                    complete = true;
+                }
+            }
+            if ui.button("取消").small().ghost().clicked() {
+                cancel = true;
+            }
+        });
+        if start_tags {
+            self.batch_tags = Some(String::new());
+        }
+        if cancel {
+            self.batch_tags = None;
+            self.multi.clear();
+            self.selected = None;
+        }
+        if complete {
+            for id in ids {
+                actions.push(Action::Complete(id));
+            }
+            self.batch_tags = None;
+            self.multi.clear();
+            self.selected = None;
+        }
+        if submit && let Some(raw) = self.batch_tags.take() {
+            let added = parse_tags_input(&raw);
+            if !added.is_empty() {
+                // 批量条是「追加标记」：保留每条原有标签，只补新标签（去重）。
+                for target in self.batch_items() {
+                    let tags = append_tags(&target.tags, &added);
+                    if tags != target.tags {
+                        self.save_field(
+                            &target.id,
+                            serde_json::json!({ "tags": tags }),
+                            serde_json::json!({ "tags": target.tags }),
+                            actions,
+                        );
+                    }
+                }
+            }
+            self.multi.clear();
+            self.selected = None;
+        }
+    }
+
+    /// 进入行内标签编辑：多选时这一批标签对整批生效（`L` / 行尾标签图标共用）。
+    fn begin_tag_edit(&mut self, item: &TaskItem) {
+        self.tag_edit = Some(TitleEdit {
+            id: item.id.clone(),
+            text: item.tags.join(" "),
+        });
+        self.tag_batch = self.checked_ids().len() > 1;
+        self.detail = None;
+    }
+
     fn save_field(&mut self, id: &str, patch: Value, previous: Value, actions: &mut Vec<Action>) {
         if let Some(snapshot) = self.snapshot.as_mut()
             && let Some(item) = snapshot.items.iter_mut().find(|item| item.id == id)
@@ -2842,6 +3195,10 @@ impl GuiApp {
     fn handle_keys(&mut self, ui: &mut Ui<'_>, items: &[TaskItem], actions: &mut Vec<Action>) {
         // Esc 的优先级：行内标签编辑 > 行内标题编辑 > 详情抽屉 > 清空选中。
         if ui.key_pressed(Key::Escape) {
+            if self.batch_tags.is_some() {
+                self.batch_tags = None;
+                return;
+            }
             if self.tag_edit.is_some() {
                 self.tag_edit = None;
                 self.tag_batch = false;
@@ -2860,8 +3217,12 @@ impl GuiApp {
             self.multi.clear();
             return;
         }
-        // 抽屉/行内编辑打开时不抢列表的 ↑↓/Enter/Space（输入框自己处理编辑键）。
-        if self.detail.is_some() || self.title_edit.is_some() || self.tag_edit.is_some() {
+        // 抽屉/行内编辑/批量条打开时不抢列表的 ↑↓/Enter/Space（输入框自己处理编辑键）。
+        if self.detail.is_some()
+            || self.title_edit.is_some()
+            || self.tag_edit.is_some()
+            || self.batch_tags.is_some()
+        {
             return;
         }
         let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
@@ -2937,12 +3298,14 @@ impl GuiApp {
         }
         // L 行内改标签（空格分隔；留空即清空）；多选时对整批生效。
         if ui.shortcut_pressed(Shortcut::new('l'))
-            && let Some(item) = &selected_item
+            && let Some(item) = selected_item.clone()
         {
-            self.tag_edit = Some(TitleEdit {
-                id: item.id.clone(),
-                text: item.tags.join(" "),
-            });
+            if self.checked_ids().len() > 1 {
+                // 多选直接进批量条，不再只改当前这一行。
+                self.batch_tags = Some(String::new());
+            } else {
+                self.begin_tag_edit(&item);
+            }
         }
         // Space 完成/重开。
         if ui.key_pressed(Key::Space)
@@ -3297,7 +3660,7 @@ impl GuiApp {
                                     .text_color(theme::text3());
                             });
                         });
-                    ui_kit::stat_row(ui, theme::red(), "超期", &overdue.to_string());
+                    ui_kit::stat_row(ui, theme::text3(), "超期", &overdue.to_string());
                     ui_kit::stat_row(ui, theme::green(), "执行中", &running.to_string());
                     let inbox_row = ui_kit::stat_row_clickable(
                         ui,
@@ -5211,17 +5574,35 @@ impl GuiApp {
                     .collect()
             })
             .unwrap_or_default();
+        // 最近解决：snapshot 已按 completed_at 取前 3 条，这里再套一次数据范围。
+        let done_items: Vec<TaskItem> = snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .done
+                    .iter()
+                    .filter(|item| self.settings.float_scope.accepts(item))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 「还有 N 条」只数列表外的；已完成沉到「最近解决」组，不再算进提示。
+        // 卡片按「total - tasks 数量」算「还有 N 条」；已完成单独在「最近解决」组，不计入 total。
+        let shown = scoped_tasks.len() + done_items.len();
+        let hidden = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.total.saturating_sub(shown))
+            .unwrap_or(0);
+        let total = scoped_tasks.len() + hidden;
         let data = float::FloatData {
             inbox: &inbox_items,
+            done: &done_items,
             tasks: &scoped_tasks,
             as_of: snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.fetched_at.as_str())
                 .unwrap_or(""),
-            total: snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.total)
-                .unwrap_or(0),
+            total,
             scope: self.settings.float_scope,
             sort: self.settings.sort_mode,
             source_icons: &self.settings.source_icons,
@@ -5288,6 +5669,30 @@ impl GuiApp {
                 ui.toast("打开原文失败（链接无效或浏览器不可用）");
             }
             Some(float::FloatAction::OpenUrl(_)) => {}
+            Some(float::FloatAction::CopyTitle(title)) => {
+                ui.copy_text(&title);
+                self.float.copied_at = Some(Instant::now());
+                // 1.4s 后要重绘一次把脚注提示收回去（否则会停到下一次交互）。
+                ui.request_repaint_after(Duration::from_millis(1400));
+            }
+            Some(float::FloatAction::Rename { id, title }) => {
+                let previous = snapshot
+                    .as_ref()
+                    .and_then(|snapshot| {
+                        snapshot
+                            .items
+                            .iter()
+                            .chain(snapshot.done.iter())
+                            .find(|item| item.id == id)
+                            .map(|item| item.title.clone())
+                    })
+                    .unwrap_or_default();
+                self.send(Action::UpdateTask {
+                    id,
+                    patch: serde_json::json!({ "title": title }),
+                    previous: serde_json::json!({ "title": previous }),
+                });
+            }
             Some(float::FloatAction::OpenMain) => {
                 ui.open_window(Window::MAIN, main_options());
             }
@@ -5461,6 +5866,7 @@ impl App for GuiApp {
                         .retain(|(_, at)| at.elapsed() < Duration::from_secs(5));
                 }
                 Update::Summary(summary) => self.summary = Some(*summary),
+                Update::Board(board) => self.board = Some(*board),
                 Update::Sources(sources) => {
                     self.sources = sources;
                     if let Some(audit) = self.audit.clone()
@@ -5755,6 +6161,7 @@ fn spawn_worker(
         let mut last_chain: Option<ChainSnapshot> = None;
         let mut last_inbox: Option<InboxSnapshot> = None;
         let mut last_summary: Option<SummaryStats> = None;
+        let mut last_board: Option<SummaryStats> = None;
         let mut last_trash: Option<TrashSnapshot> = None;
         let mut last_settings: Option<ServeSettings> = None;
         let mut last_error: Option<String> = None;
@@ -6018,6 +6425,14 @@ fn spawn_worker(
                     let _ = tx_update.send(Update::Summary(Box::new(summary)));
                     dirty = true;
                 }
+                // 看板窗口 90 天，聚合成 4 个数字只要一次查询；跟日报同频即可。
+                if let Ok(board) = client.summary_stats_days_tz(90, local_offset_minutes())
+                    && last_board.as_ref() != Some(&board)
+                {
+                    last_board = Some(board.clone());
+                    let _ = tx_update.send(Update::Board(Box::new(board)));
+                    dirty = true;
+                }
                 // 回收站与消息同频兜底（软删/恢复/彻底删除后 2s 内自动对齐）。
                 if let Ok(trash) = client.trash()
                     && last_trash.as_ref() != Some(&trash)
@@ -6269,6 +6684,126 @@ fn strip_tag_tokens(raw: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------- 完成时间线（ADR-0028）
+
+/// 时间线分节头：`今天 · 12-11 · 2 条`（细线 + 日期 + 条数，不画竖线/圆点）。
+/// 展开态右侧给「收起」，点整行收回（否则展开后没有回到折叠态的入口）。
+fn done_day_head(
+    ui: &mut Ui<'_>,
+    label: &str,
+    iso: &str,
+    count: usize,
+    show_collapse: bool,
+) -> cpui::Response {
+    let (_, response) = ui
+        .row()
+        .w_fill()
+        .pt(8.0)
+        .pb(1.0)
+        .px(8.0)
+        .items_center()
+        .gap(6.0)
+        .rounded(6.0)
+        .hover(|style| style.bg(theme::hover()))
+        .children_with_response(|ui| {
+            ui.text(format!("{label} · {}", short_iso(iso)))
+                .text_size(10.5)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text2());
+            ui.text(format!("{count} 条"))
+                .text_size(10.5)
+                .text_color(theme::text3());
+            if show_collapse {
+                ui.container(Style::row().w_fill().justify_end())
+                    .children(|ui| {
+                        ui.text("收起").text_size(10.0).text_color(theme::text3());
+                    });
+            }
+        });
+    if response.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    response
+}
+
+/// 折叠入口行（昨天 / 更早）：整行可点，右侧不额外放按钮。
+fn done_fold_row(ui: &mut Ui<'_>, label: &str) -> cpui::Response {
+    let (_, response) = ui
+        .row()
+        .w_fill()
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .rounded(6.0)
+        .hover(|style| style.bg(theme::hover()))
+        .children_with_response(|ui| {
+            ui.icon(IconName::ChevronRight)
+                .size(12.0)
+                .text_color(theme::text3());
+            ui.text(label).text_size(11.0).text_color(theme::text2());
+        });
+    if response.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    response
+}
+
+/// 时间线的一行：勾选框（唯一完成/撤回入口）+ 删除线标题 + [自动] + 完成时刻 + 撤回。
+/// 整行不接点击：避免和标题双击/三击手势打架。
+fn done_history_row(ui: &mut Ui<'_>, item: &TaskItem, actions: &mut Vec<Action>) {
+    let mut checked = true;
+    let mut reopen = false;
+    ui.row()
+        .w_fill()
+        .h(theme::ROW_H)
+        .px(8.0)
+        .gap(10.0)
+        .items_center()
+        .rounded(8.0)
+        .hover(|style| style.bg(theme::row_hover()))
+        .children(|ui| {
+            if ui.checkbox(&mut checked, "").changed() && !checked {
+                reopen = true;
+            }
+            ui.rich_text::<()>(|text| {
+                text.text(&item.title).line_through().muted();
+            })
+            .truncate()
+            .w_fill();
+            if item.done_source.as_deref() == Some("sync") {
+                ui_kit::chip(ui, "自动", theme::text3(), theme::hover());
+            }
+            if let Some((_, clock)) = done_local_time(item.completed_at.as_deref()) {
+                ui.text(clock).text_size(10.5).text_color(theme::text3());
+            }
+            let (_, undo) = ui
+                .container(Style::row().h(20.0).px(4.0).rounded(4.0))
+                .hover(|style| style.bg(theme::hover()))
+                .children_with_response(|ui| {
+                    ui.text("撤回").text_size(10.5).text_color(theme::text3());
+                });
+            if undo.hovered() {
+                ui.set_cursor(cpui::CursorIcon::Pointer);
+            }
+            if undo.clicked() {
+                reopen = true;
+            }
+        });
+    if reopen {
+        actions.push(Action::Reopen(item.id.clone()));
+    }
+}
+
+/// `2026-12-11` → `12-11`（时间线分节头用）。
+fn short_iso(iso: &str) -> String {
+    iso.get(5..10).unwrap_or(iso).to_owned()
+}
+
+fn short_date(date: Date) -> String {
+    format!("{:02}-{:02}", date.month(), date.day())
+}
+
 // ---------------------------------------------------------------- 小工具
 
 fn iso_date(date: Date) -> String {
@@ -6282,6 +6817,102 @@ fn parse_iso_date(iso: &str) -> Option<Date> {
     let month: u8 = parts.next()?.parse().ok()?;
     let day: u8 = parts.next()?.parse().ok()?;
     Date::new(year, month, day)
+}
+
+/// 完成时刻（UTC ISO）→ 本地 (日期, `HH:MM`)。解析/转换失败返回 None，行归「更早」。
+fn done_local_time(iso: Option<&str>) -> Option<(Date, String)> {
+    let epoch = utc_epoch_secs(iso?)?;
+    let (year, month, day, hour, minute) = local_parts(epoch)?;
+    Some((
+        Date::new(year, month, day)?,
+        format!("{hour:02}:{minute:02}"),
+    ))
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.sss]Z` → Unix 秒；只接受固定格式（服务端 `now_ts` 的格式）。
+fn utc_epoch_secs(iso: &str) -> Option<i64> {
+    if iso.len() < 19 {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| iso.get(range)?.parse::<i64>().ok();
+    let year = number(0..4)?;
+    let month = number(5..7)?;
+    let day = number(8..10)?;
+    let hour = number(11..13)?;
+    let minute = number(14..16)?;
+    let second = number(17..19)?;
+    let days = days_from_civil(year, month as u32, day as u32);
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Howard Hinnant `days_from_civil`：公历日期 → 1970-01-01 起的天数。
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = (month as i64 + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// 本地时区相对 UTC 的分钟偏移（东八区 480）；拿不到时 0（退回 UTC 日界）。
+#[cfg(unix)]
+fn local_offset_minutes() -> i32 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let time = now as libc::time_t;
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    let mut utc: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r / gmtime_r 只写各自的 tm，且线程安全。
+    let local_ok = !unsafe { libc::localtime_r(&time, &mut local) }.is_null();
+    let utc_ok = !unsafe { libc::gmtime_r(&time, &mut utc) }.is_null();
+    if !local_ok || !utc_ok {
+        return 0;
+    }
+    let local_secs = tm_epoch(&local);
+    let utc_secs = tm_epoch(&utc);
+    ((local_secs - utc_secs) / 60) as i32
+}
+
+#[cfg(unix)]
+fn tm_epoch(tm: &libc::tm) -> i64 {
+    let days = days_from_civil(
+        (tm.tm_year + 1900) as i64,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+    );
+    days * 86_400 + (tm.tm_hour as i64) * 3_600 + (tm.tm_min as i64) * 60 + tm.tm_sec as i64
+}
+
+#[cfg(not(unix))]
+fn local_offset_minutes() -> i32 {
+    0
+}
+
+#[cfg(unix)]
+fn local_parts(epoch: i64) -> Option<(i32, u8, u8, u8, u8)> {
+    let time = epoch as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r 只写 tm，且对并发调用是线程安全的（libc 契约）。
+    let done = unsafe { libc::localtime_r(&time, &mut tm) };
+    if done.is_null() {
+        return None;
+    }
+    Some((
+        (tm.tm_year + 1900) as i32,
+        (tm.tm_mon + 1) as u8,
+        tm.tm_mday as u8,
+        tm.tm_hour as u8,
+        tm.tm_min as u8,
+    ))
+}
+
+#[cfg(not(unix))]
+fn local_parts(_epoch: i64) -> Option<(i32, u8, u8, u8, u8)> {
+    None
 }
 
 /// 归一化 `HH:MM`（也接受 `H:MM` / `HHMM`）；非法返回 None。
@@ -6595,6 +7226,17 @@ fn parse_tags_input(raw: &str) -> Vec<String> {
     tags
 }
 
+/// 追加标签：保留原有顺序，只补不重复的新标签（批量「加标记」用）。
+fn append_tags(existing: &[String], added: &[String]) -> Vec<String> {
+    let mut tags = existing.to_vec();
+    for tag in added {
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
+        }
+    }
+    tags
+}
+
 /// 行内标签 chip 的文字：超过 8 个字截断，避免长标签把行撑开。
 fn short_tag(tag: &str) -> String {
     if tag.chars().count() > 8 {
@@ -6870,6 +7512,16 @@ fn settings_row(
                 });
                 right(ui);
             });
+    });
+}
+
+/// 看板单格：大数字 + 小标签（今日页 4 格，和监控页 kpi_card 分开：这里不占卡面）。
+fn board_stat(ui: &mut Ui<'_>, label: &str, value: &str) {
+    ui.column().gap(0.0).children(|ui| {
+        ui.text(value)
+            .text_size(17.0)
+            .font_weight(FontWeight::SEMIBOLD);
+        ui.text(label).text_size(10.5).text_color(theme::text3());
     });
 }
 
@@ -7174,6 +7826,24 @@ mod tests {
     }
 
     #[test]
+    fn utc_epoch_and_local_done_time() {
+        // 2026-12-08T09:12:00Z 的 Unix 秒（与 `date -u` 对齐）。
+        assert_eq!(
+            utc_epoch_secs("2026-12-08T09:12:00.000Z"),
+            Some(1_796_721_120)
+        );
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        // 本地时区未知，只断言返回了合法日期与 HH:MM；日期应落在 UTC 日 ±1 内。
+        let (date, clock) = done_local_time(Some("2026-12-08T09:12:00.000Z")).expect("local time");
+        assert_eq!(clock.len(), 5);
+        assert_eq!(clock.as_bytes()[2], b':');
+        let utc_date = Date::new(2026, 12, 8).expect("date");
+        assert!(utc_date.days_until(date).abs() <= 1);
+        assert_eq!(done_local_time(None), None);
+        assert_eq!(done_local_time(Some("not-a-timestamp")), None);
+    }
+
+    #[test]
     fn due_buckets_follow_local_today() {
         let today = Date::new(2026, 12, 8).expect("date");
         assert_eq!(
@@ -7217,6 +7887,19 @@ mod tests {
         );
         assert_eq!(source_last_poll_label(&Value::Null), "—");
         assert_eq!(source_last_error(&Value::Null), None);
+    }
+
+    #[test]
+    fn append_tags_keeps_existing_and_dedups() {
+        let existing = vec!["工作".to_owned()];
+        let added = vec!["客户A".to_owned(), "工作".to_owned()];
+        assert_eq!(
+            append_tags(&existing, &added),
+            vec!["工作", "客户A"],
+            "原有标签保留，新标签追加且去重"
+        );
+        assert_eq!(append_tags(&[], &added), vec!["客户A", "工作"]);
+        assert_eq!(append_tags(&existing, &[]), vec!["工作"]);
     }
 
     #[test]
@@ -7378,6 +8061,8 @@ mod tests {
             url: None,
             description: Some("旧描述".to_owned()),
             sort: Some(3),
+            completed_at: None,
+            done_source: None,
             ext: serde_json::json!({}),
         }
     }

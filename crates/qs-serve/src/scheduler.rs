@@ -139,6 +139,12 @@ pub fn spawn_trash_sweeper(data_dir: PathBuf) -> std::thread::JoinHandle<()> {
                 },
                 Err(error) => eprintln!("qs-serve: 回收站清理打不开数据库（{error}）"),
             }
+            // 对账审计保留 90 天（独立于任务回收站）。
+            if let Ok(db) = Db::open(data_dir.join("qs.db"))
+                && let Err(error) = qs_store::reconcile::purge_older_than(&db, 90)
+            {
+                eprintln!("qs-serve: 对账审计清理失败（{error}）");
+            }
             std::thread::sleep(TRASH_SWEEP);
         }
     })

@@ -1,0 +1,18 @@
+{
+  "_readme": "机器层示例，不要提交真实值。实际文件由 serve 写到 <data_dir>/machine.json（0600，写前 .bak）；日常用 GUI 或 PATCH /v1/machine/{id} 维护。",
+  "version": "qs.machine.v1",
+  "sources": {
+    "zentao:mybugs": {
+      "values": {
+        "account": "your-name",
+        "password": "your-password"
+      }
+    },
+    "aws:pif": {
+      "values": {
+        "python": "/usr/local/bin/python3",
+        "aws_pif_script": "/path/to/your/aws-assistant/script.py"
+      }
+    }
+  }
+}

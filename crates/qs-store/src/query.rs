@@ -113,7 +113,7 @@ const SUMMARY_MAX_DAYS: u32 = 90;
 /// 日报默认窗口（天）。
 const SUMMARY_DEFAULT_DAYS: u32 = 7;
 
-/// `summary-stats`：按 UTC 日期聚合 task 变更（created/done/reopened/deleted），
+/// `summary-stats`：按日期聚合 task 变更（created/done/reopened/deleted），默认 UTC 日界，
 /// 窗口默认最近 7 天；`stats` 额外给当前未完成/逾期数。日报 md 渲染复用本结果。
 fn summary_run(db: &Db, params: &HashMap<String, String>) -> Result<ViewResult> {
     let spec = view("summary-stats").expect("summary view registered");
@@ -135,6 +135,33 @@ fn summary_run(db: &Db, params: &HashMap<String, String>) -> Result<ViewResult> 
             json!({ "field": "days" }),
         )));
     }
+
+    // 本地日界（ADR-0028）：`tz_offset_minutes` 把分组日期平移到用户时区；
+    // 缺省 0 == 旧的 UTC 口径，老客户端行为不变。
+    let tz_minutes: i32 = match params.get("tz_offset_minutes") {
+        Some(raw) => raw.parse::<i32>().map_err(|_| {
+            StoreError::Core(QsError::with_details(
+                ErrorCode::InvalidArgument,
+                "tz_offset_minutes must be an integer",
+                json!({ "field": "tz_offset_minutes" }),
+            ))
+        })?,
+        None => 0,
+    };
+    if !(-1440..=1440).contains(&tz_minutes) {
+        return Err(StoreError::Core(QsError::with_details(
+            ErrorCode::InvalidArgument,
+            "tz_offset_minutes must be in -1440..=1440",
+            json!({ "field": "tz_offset_minutes" }),
+        )));
+    }
+    let offset = time::UtcOffset::from_whole_seconds(tz_minutes * 60).map_err(|_| {
+        StoreError::Core(QsError::with_details(
+            ErrorCode::InvalidArgument,
+            "tz_offset_minutes is not a valid UTC offset",
+            json!({ "field": "tz_offset_minutes" }),
+        ))
+    })?;
 
     // date 过滤（gte/lte/eq）在窗口内再裁一次；非法过滤字段仍报 invalid_filter。
     let mut date_from: Option<String> = None;
@@ -170,17 +197,26 @@ fn summary_run(db: &Db, params: &HashMap<String, String>) -> Result<ViewResult> 
         }
     }
 
-    let now = qs_core::now();
-    let today = now.date();
+    let today = qs_core::now().to_offset(offset).date();
     let start = today
         .checked_sub(time::Duration::days(i64::from(days) - 1))
         .expect("date in range");
-    let window_start = format!("{start}T00:00:00.000Z");
-    let window_end = format!("{}T00:00:00.000Z", today + time::Duration::days(1));
+    // 窗口按「本地零点」换回 UTC；SQL 用同一偏移把 `at` 平移到本地日再取日期。
+    let window_start = format_ts(
+        (start - time::Duration::days(1))
+            .midnight()
+            .assume_offset(offset),
+    );
+    let window_end = format_ts(
+        (today + time::Duration::days(2))
+            .midnight()
+            .assume_offset(offset),
+    );
+    let sql_offset = format!("{tz_minutes:+} minutes");
 
     let mut counts: HashMap<String, (i64, i64, i64, i64)> = HashMap::new();
     let mut stmt = db.conn().prepare(
-        "SELECT substr(at, 1, 10) AS day,
+        "SELECT substr(datetime(at, ?3), 1, 10) AS day,
                 COALESCE(SUM(op = 'task.create'), 0),
                 COALESCE(SUM(op = 'task.complete'), 0),
                 COALESCE(SUM(op = 'task.reopen'), 0),
@@ -189,7 +225,7 @@ fn summary_run(db: &Db, params: &HashMap<String, String>) -> Result<ViewResult> 
          WHERE entity = 'task' AND at >= ?1 AND at < ?2
          GROUP BY day",
     )?;
-    let rows = stmt.query_map([&window_start, &window_end], |row| {
+    let rows = stmt.query_map([&window_start, &window_end, &sql_offset], |row| {
         Ok((
             row.get::<_, String>(0)?,
             (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?),

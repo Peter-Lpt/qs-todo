@@ -1,10 +1,10 @@
 {
   "fixture_version": "1",
   "api": "integrations",
-  "notes": "新建集成页的内置模板目录（issue 6）：只读、不读库。正例断言 5 个模板按 kind 字典序、push_only 标记与 schema 形状（只断言类型与少数稳定字段，避免把本机 skill 绝对路径写进契约）；反例用错误 token 断言鉴权语义与其它 GET 一致。pif/wps 已从 push-only 改为本机 CLI 桥接 pull。",
+  "notes": "新建集成页的插件模板目录（ADR-0021）：只读、不读库。kind 为命名空间化插件 id；旧 kind 由内核归一，旧客户端照旧渲染模板。反例用错误 token 断言鉴权语义。",
   "cases": [
     {
-      "name": "正例：5 个内置模板（gitlab/pif/wps/zentao/zentao_bugs，按 kind 字典序）",
+      "name": "正例：6 个内置插件模板（插件 id，按目录顺序）",
       "kind": "positive",
       "match": "subset",
       "request": {
@@ -18,8 +18,8 @@
           "version": "qs.integrations.v1",
           "items": [
             {
-              "kind": "gitlab",
-              "name": "GitLab",
+              "kind": "gitlab.issues",
+              "name": "GitLab Issue",
               "push_only": false,
               "schema": {
                 "type": "object"
@@ -27,8 +27,8 @@
               "defaults": {}
             },
             {
-              "kind": "pif",
-              "name": "AWS · PIF",
+              "kind": "github.issues",
+              "name": "GitHub Issue",
               "push_only": false,
               "schema": {
                 "type": "object"
@@ -36,8 +36,8 @@
               "defaults": {}
             },
             {
-              "kind": "wps",
-              "name": "WPS 365 · 表格待办",
+              "kind": "zentao.tasks",
+              "name": "禅道任务",
               "push_only": false,
               "schema": {
                 "type": "object"
@@ -45,8 +45,8 @@
               "defaults": {}
             },
             {
-              "kind": "zentao",
-              "name": "禅道",
+              "kind": "zentao.mybugs",
+              "name": "禅道「我的 Bug」",
               "push_only": false,
               "schema": {
                 "type": "object"
@@ -54,8 +54,17 @@
               "defaults": {}
             },
             {
-              "kind": "zentao_bugs",
-              "name": "禅道 · 我的 Bug",
+              "kind": "aws.pif",
+              "name": "AWS PIF",
+              "push_only": false,
+              "schema": {
+                "type": "object"
+              },
+              "defaults": {}
+            },
+            {
+              "kind": "wps.sheet",
+              "name": "WPS 智能表格",
               "push_only": false,
               "schema": {
                 "type": "object"
@@ -64,7 +73,8 @@
             }
           ]
         }
-      }
+      },
+      "notes": "插件模型（ADR-0021）：kind 现在是命名空间化插件 id，旧 kind 由内核归一；只断言稳定字段与 schema 形状。"
     },
     {
       "name": "反例：令牌非法 → 401",

@@ -285,7 +285,10 @@ fn poll_rejects_bad_config_before_network() {
         )
         .expect_err("token in config");
     assert_eq!(error.kind, FailureKind::Config);
-    assert!(error.message.contains("credentials"), "message: {error}");
+    assert!(
+        error.message.contains("凭据") || error.message.contains("credentials"),
+        "message: {error}"
+    );
 }
 
 #[test]

@@ -14,8 +14,11 @@
 - **触发链**：分诊（triage）→ 触发器（条件→计划，支持 dry-run / 冷却）→ 派发（dispatch）→ hook 回调 → 日志按 trace 串联。
 - **执行 / 会话**：任务↔会话 N:M，claim / beat / detach；心跳只写设备库，5 分钟无心跳判 `lost`；**完成只由显式 done 触发**。
 - **agent 可操作**：`agent/` 一处放齐 skill、Claude Code hooks、DSH 包装器；hook 300ms fail-open，会话结束只 detach。
-- **集成**：GitLab、禅道走 REST；禅道「我的 Bug」、PIF、WPS 走本机 CLI 桥接（复用本机登录态，不在 GUI 存密钥）。
-  桥接脚本路径经配置项或环境变量指定，仓库不含本机路径。
+- **数据源**：类型 = 插件，内置与第三方同一契约、同 kind 可多实例。内置 6 个插件：
+  禅道「我的 Bug」（内置 Rust 登录/翻页，不依赖个人目录脚本）、禅道任务、GitLab issue、GitHub issue
+  走 REST；PIF / WPS 走本机命令桥接（路径属机器层，仓库不含本机路径）。声明式 schema 驱动表单与校验；
+  第三方可用可执行协议插件（stdin/stdout JSON）放到 `<data_dir>/plugins/`，不改核心代码。
+  外部关闭 → 本地按 `reconcile_mode` / `reconcile_guard` 对账完成，本地手改默认不被覆盖。
 - **桌面端**：CPUI 主窗（今日 / 执行 / 收件箱 / 监控 / 日志 / 设置）+ 可缩放悬浮窗 + 非模态详情抽屉 + 桶内拖拽排序。
 
 ## 架构
@@ -24,7 +27,7 @@
 CLI (qs) ─┐
 GUI (qs-app) ─┼─ HTTP + SSE ─► qs-serve（唯一持库 / 写进程）─► qs-store ─► SQLite
 agent / 脚本 ─┘                    │                              qs.db + local.db
-                                   └─ 轮询 qs-integrations（GitLab / 禅道 REST；PIF / WPS / 禅道 Bug 走本机 CLI）
+                                   └─ 轮询 qs-integrations 插件（REST：禅道/GitLab/GitHub；本机命令：PIF/WPS）
 ```
 
 | crate | 职责 |
@@ -35,10 +38,10 @@ agent / 脚本 ─┘                    │                              qs.db 
 | `qs-serve` | 常驻进程：唯一持库 / 写进程，对 `127.0.0.1` 提供 HTTP API + SSE + 集成轮询 |
 | `qs-cli` | `qs` 命令行：全部走 HTTP，不直接连库 |
 | `qs-app` | CPUI GUI：主窗 + 悬浮窗，只当 API 客户端（含 macOS Dock / 菜单栏集成，其他平台为 no-op） |
-| `qs-integrations` | 集成适配层：`Adapter` / `Transport` 抽象 + 内置适配器；不依赖内核、不碰数据库 |
+| `qs-integrations` | 数据源插件层：`Adapter` / `Plugin` / `Transport` + 内置插件；不依赖内核、不碰数据库 |
 
 `contracts/v1/` 是冻结的 API fixture（契约测试直接读取）；`ci/` 是门禁脚本；`agent/` 是 agent 接入层；
-`integrations/` 是各渠道的配置 schema 与接入说明。
+`integrations/` 是各插件的 `schema.json` / manifest 与接入说明（见 [`integrations/README.md`](integrations/README.md)）。
 
 ## 快速开始
 
@@ -71,9 +74,11 @@ cargo run -p qs-app              # 打开 GUI（未检测到 serve 时会拉起�
 完整清单与说明见 [`.env.example`](.env.example)（程序不自动加载 `.env`，需自行 export）。
 
 常见配置集中在项目里的 [`config/qs.config.json`](config/qs.config.example.json)（真实文件已 gitignore：
-地址/令牌/数据目录、集成通用配置、每个源自己的配置与凭据）。复制
+地址/令牌/数据目录、通用配置、每个源的项目级配置）。复制
 `config/qs.config.example.json` 为 `config/qs.config.json` 即可；serve 启动时按它 upsert 本机库，
-界面里改完会回写这份文件。设计见 [ADR-0020](docs/adr/0020-project-config.md)。
+界面里改完会回写这份文件。**凭据与本机路径不进项目文件**：由 serve 存 `<data_dir>/machine.json`（0600）
+与 `<data_dir>/creds/`，界面上填或 `PATCH /v1/machine/{id}`。设计见
+[ADR-0020](docs/adr/0020-project-config.md)、[ADR-0022](docs/adr/0022-config-layers.md)。
 
 GUI 也支持无窗口离屏渲染（不弹窗，写一张 PNG），便于在 CI / 后台检查界面：
 

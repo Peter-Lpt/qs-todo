@@ -28,6 +28,7 @@ use crate::cursor::PageCursor;
 use crate::error::{AdapterError, TestOutcome};
 use crate::http::{HttpRequest, Transport, encode_component, url_with_query};
 use crate::item::{CanonicalItem, DroppedItem, PollBatch};
+use crate::plugin::Manifest;
 use crate::schema;
 
 /// GitLab 实例限制：`per_page` 最大 100（分页文档）。
@@ -56,44 +57,12 @@ impl GitLabAdapter {
     }
 
     /// 配置 schema（与 `integrations/gitlab/schema.json` 必须一致，测试会断言）。
+    /// 配置 schema：唯一事实源是 `integrations/gitlab.issues/schema.json`（编译期内嵌）。
     pub fn schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "base_url": {
-                    "type": "string",
-                    "description": "GitLab 实例根地址（不含 /api/v4），如 https://gitlab.example.com",
-                    "default": "https://gitlab.example.com"
-                },
-                "project_id": {
-                    "type": "string",
-                    "description": "项目 ID（数字）或命名空间/项目路径（如 group/project，适配器负责 URL 编码）"
-                },
-                "state": {
-                    "type": "string",
-                    "description": "issue 状态过滤（GitLab state 参数）",
-                    "enum": ["opened", "closed", "all"],
-                    "default": "opened"
-                },
-                "per_page": {
-                    "type": "integer",
-                    "description": "单页条数，GitLab 上限 100",
-                    "default": DEFAULT_PER_PAGE
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "x-common": true,
-                    "description": "单次 HTTP 超时（毫秒），上限 30000（ADR-0011 适配器单次运行 ≤30s）",
-                    "default": 10_000
-                },
-                "token": {
-                    "type": "string",
-                    "description": "Personal/Project Access Token（PRIVATE-TOKEN 头；scope 至少 api）",
-                    "x-secret": true
-                }
-            },
-            "required": ["base_url", "project_id", "token"]
-        })
+        serde_json::from_str(include_str!(
+            "../../../../integrations/gitlab.issues/schema.json"
+        ))
+        .expect("schema.json 必须合法")
     }
 
     fn timeout(&self, config: &Config) -> Result<std::time::Duration, AdapterError> {
@@ -234,12 +203,10 @@ impl GitLabAdapter {
 }
 
 impl Adapter for GitLabAdapter {
-    fn kind(&self) -> &'static str {
-        "gitlab"
-    }
-
-    fn config_schema(&self) -> Value {
-        Self::schema()
+    fn manifest(&self) -> Manifest {
+        crate::plugin::Manifest::builtin("gitlab.issues", "GitLab Issue", "gitlab", Self::schema())
+            .with_description("GitLab REST v4：按更新时间增量拉取项目 issue")
+            .with_status_map(&[("opened", "open"), ("closed", "closed")])
     }
 
     fn test_connection(&self, config: &Config, credential: Option<&Credentials>) -> TestOutcome {

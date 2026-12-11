@@ -1,24 +1,20 @@
-//! 项目配置（`config/qs.config.json`）的定位、应用与回写（ADR-0020）。
+//! 项目配置（`config/qs.config.json`）的定位、应用与回写（ADR-0020/0023）。
 //!
-//! 一句话边界：**配置文件是「可读可改的入口」，`local.db` 是运行期真相**。
-//! 启动时把文件 upsert 进设备库；GUI/API 改动后把设备库现状回写文件，
-//! 文件因此始终是「当前项目所有用到的配置」的一份完整快照（含凭据，已 gitignore）。
-//!
-//! 只在两种情况下参与：`QS_CONFIG` 显式指定，或数据目录是默认的 `~/.qs-todo`。
-//! 测试/UI 审计用 `QS_DATA_DIR` 指向临时目录——此时不读也不写项目配置，
-//! 避免把真实配置灌进临时库或把截图数据写回仓库。
+//! 一句话边界：**配置文件是「可提交的入口」，`local.db` 是运行期真相，`machine.json` 是本机层**。
+//! 项目层只放非敏感、跨机器一致的值；凭据与 `x-locator`（解释器/命令路径）写到
+//! `<data_dir>/machine.json`（0600，不进仓库）。启动时把项目文件 upsert 进设备库；
+//! GUI/API 改动后把设备库现状回写项目文件与机器文件。
 
 use std::path::{Path, PathBuf};
 
 use qs_core::config::{self, IntegrationsConfig, ProjectConfig, ServerConfig, SourceConfig};
 use qs_core::{ErrorCode, QsError};
-use qs_integrations::config::hoist_common;
-use qs_integrations::templates;
-use qs_store::sources;
-use serde_json::{Value, json};
-
 use qs_store::StoreError;
 use qs_store::settings as serve_settings;
+use qs_store::sources;
+use serde_json::{Map, Value, json};
+
+use crate::integrations as ints;
 
 /// 已定位并解析的项目配置。
 pub struct Loaded {
@@ -62,18 +58,16 @@ pub fn expand_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// 把文件内容 upsert 进设备库：轮询间隔、集成通用配置、每个源（含凭据）。
-///
-/// 只增不删：删源请走 GUI/API（文件里删掉一个源不会连带删库，防止误删）。
+/// 把文件内容 upsert 进设备库：轮询间隔、集成通用配置、每个源（项目值/机器值分开）。
 pub fn apply(local: &qs_store::Db, data_dir: &Path, config: &ProjectConfig) -> Result<(), QsError> {
     if let Some(seconds) = config.server.poll_interval_seconds {
         let seconds = seconds.clamp(0, serve_settings::MAX_POLL_INTERVAL_SECONDS);
         serve_settings::set_poll_interval(local, seconds).map_err(store)?;
     }
     serve_settings::set_common(local, &config.integrations.common).map_err(store)?;
+    let catalog = ints::catalog(data_dir);
     for source in &config.integrations.sources {
-        // 单个源写失败只警告：配置文件手改容易出错，不能因此让 serve 起不来。
-        if let Err(error) = upsert_source(local, data_dir, source) {
+        if let Err(error) = upsert_source(local, data_dir, &catalog, source) {
             eprintln!("qs-serve: 项目配置里的集成 {} 未生效：{error}", source.id);
         }
     }
@@ -83,27 +77,20 @@ pub fn apply(local: &qs_store::Db, data_dir: &Path, config: &ProjectConfig) -> R
     Ok(())
 }
 
-/// 用当前内置 schema 刷新已存源的表单描述。
-///
-/// 目的：老库里的 schema 没有 `x-common` 标记，界面会把「超时/脚本路径」这类
-/// 通用字段继续显示在单个源里。刷新是纯声明性的，不动配置值与凭据。
+/// 用当前插件 schema 刷新已存源的表单描述（纯声明，不动配置值与凭据）。
 pub fn refresh_schemas(local: &qs_store::Db, data_dir: &Path) -> Result<(), QsError> {
-    let templates = templates();
+    let catalog = ints::catalog(data_dir);
     for row in sources::list(local).map_err(store)? {
         let Some(id) = row["id"].as_str() else {
             continue;
         };
-        let Some(kind) = row["kind"].as_str() else {
+        let Some(plugin) = ints::plugin_for(&catalog, &row) else {
             continue;
         };
-        let Some(template) = templates.iter().find(|template| template.kind == kind) else {
-            continue;
-        };
-        if row["config_schema"] == template.schema {
+        if row["config_schema"] == *plugin.schema() {
             continue;
         }
-        let body = json!({ "config_schema": template.schema });
-        // 老配置里可能有新 schema 已删掉的字段：刷新 schema 失败就跳过，不动源本身。
+        let body = json!({ "config_schema": plugin.schema() });
         if let Err(error) = sources::update(local, id, &body, data_dir) {
             eprintln!("qs-serve: 集成 {id} 的 schema 未刷新：{error}");
         }
@@ -114,41 +101,71 @@ pub fn refresh_schemas(local: &qs_store::Db, data_dir: &Path) -> Result<(), QsEr
 fn upsert_source(
     local: &qs_store::Db,
     data_dir: &Path,
+    catalog: &qs_integrations::Catalog,
     source: &SourceConfig,
 ) -> Result<(), QsError> {
-    // 未知 kind（push/cron 这类纯接收源没有内置模板）：用空 schema 落库，
-    // 否则项目配置无法覆盖「所有用到的源」，重启后还得手工补。
-    let schema = templates()
-        .into_iter()
-        .find(|template| template.kind == source.kind)
-        .map(|template| template.schema)
-        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    let plugin = catalog.get(&source.plugin_id);
+    let (schema, project, machine, credential) = match plugin {
+        Some(plugin) => {
+            let (project, machine, credential) = ints::split_config(
+                Some(plugin.schema()),
+                &source.config,
+                Some(&source.credential),
+                &source.plugin_id,
+            );
+            // 先拆层再校验：项目文件里误写的 locator/secret 迁移到机器层，不算错。
+            ints::validate_source(plugin, &project, credential.as_ref())?;
+            (plugin.schema().clone(), project, machine, credential)
+        }
+        None => {
+            // push/cron 这类纯接收源没有插件：用空 schema 落库，保证配置可被完整快照。
+            (
+                json!({"type": "object", "properties": {}}),
+                source.config.clone(),
+                json!({}),
+                (!source.credential.as_object().is_some_and(|o| o.is_empty()))
+                    .then(|| source.credential.clone()),
+            )
+        }
+    };
+    let machine = ints::prune_empty(&machine);
+    if let Some(machine) = machine.as_object().filter(|object| !object.is_empty()) {
+        ints::update_machine_values(data_dir, &source.id, &Value::Object(machine.clone()))?;
+    }
     let body = json!({
         "id": source.id,
-        "kind": source.kind,
+        "plugin_id": source.plugin_id,
+        "kind": source.plugin_id,
         "name": source.name,
         "enabled": source.enabled,
         "config_schema": schema,
-        "config": source.config,
-        "credentials": source.credential,
+        "config": project,
+        "credentials": credential,
     });
-    if sources::get(local, &source.id).map_err(store)?.is_some() {
+    let existing = sources::get(local, &source.id).map_err(store)?;
+    // 插件或 schema 变了，旧 status（上次 poll 的成功/失败）不再可信：清空重测，避免升级后显示假绿。
+    let stale = existing.as_ref().is_none_or(|row| {
+        row["plugin_id"] != body["plugin_id"] || row["config_schema"] != body["config_schema"]
+    });
+    if existing.is_some() {
         sources::update(local, &source.id, &body, data_dir).map_err(store)?;
     } else {
         sources::create(local, &body, data_dir).map_err(store)?;
     }
+    if stale && existing.is_some() {
+        sources::set_status(local, &source.id, &json!({})).map_err(store)?;
+    }
     Ok(())
 }
 
-/// 从设备库拼出完整配置（源配置里的通用字段会被上提到 `common`）。
-///
-/// `server` 传启动时解析出的监听/鉴权参数；自动拉取间隔以库里的设置为准。
+/// 从设备库拼出完整配置（`x-common` 字段上提到 `integrations.common`）。
 pub fn compose(
     local: &qs_store::Db,
     data_dir: &Path,
     server: &ServerConfig,
 ) -> Result<ProjectConfig, QsError> {
     let settings = serve_settings::get(local).map_err(store)?;
+    let catalog = ints::catalog(data_dir);
     let mut common = settings
         .integration_common
         .as_object()
@@ -159,17 +176,38 @@ pub fn compose(
         let Some(id) = row["id"].as_str() else {
             continue;
         };
-        let kind = row["kind"].as_str().unwrap_or("push");
-        let remaining = hoist_common(kind, &row["config"], &mut common);
+        let plugin = ints::plugin_for(&catalog, &row);
+        let config = row["config"].as_object().cloned().unwrap_or_default();
+        let mut project = Map::new();
+        for (key, value) in config {
+            let shared = plugin
+                .map(|plugin| {
+                    plugin.schema()["properties"][&key]["x-common"]
+                        .as_bool()
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if shared {
+                common.entry(key).or_insert(value);
+            } else {
+                project.insert(key, value);
+            }
+        }
+        let plugin_id = row["plugin_id"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .or_else(|| row["kind"].as_str())
+            .unwrap_or("push")
+            .to_owned();
         rows.push(SourceConfig {
             id: id.to_owned(),
-            kind: kind.to_owned(),
+            plugin_id,
             name: row["name"].as_str().unwrap_or(id).to_owned(),
             enabled: row["enabled"].as_bool().unwrap_or(false),
-            config: remaining,
-            credential: sources::read_credential(data_dir, id)
-                .map_err(store)?
-                .unwrap_or_else(|| json!({})),
+            config: Value::Object(project),
+            // 项目文件不写凭据：凭据在 machine.json / 兼容的 creds 文件里。
+            credential: json!({}),
+            extra: json!({}),
         });
     }
     let mut server = server.clone();
@@ -179,17 +217,50 @@ pub fn compose(
         integrations: IntegrationsConfig {
             common: Value::Object(common),
             sources: rows,
+            extra: json!({}),
         },
+        extra: json!({}),
     })
 }
 
-/// 把设备库现状回写项目配置；没有启用项目配置时是 no-op。
+/// 把设备库现状回写项目配置与机器配置；没有启用项目配置时只写机器层。
 pub fn persist(
     local: &qs_store::Db,
     data_dir: &Path,
     path: Option<&Path>,
     server: &ServerConfig,
 ) -> Result<(), QsError> {
+    // 机器层：已存值 + 各行里仍是 x-locator/x-secret 的键（老库/手改）。
+    let mut machine = ints::load_machine(data_dir);
+    let catalog = ints::catalog(data_dir);
+    for row in sources::list(local).map_err(store)? {
+        let Some(id) = row["id"].as_str() else {
+            continue;
+        };
+        let Some(plugin) = ints::plugin_for(&catalog, &row) else {
+            continue;
+        };
+        let (_, values, credential) = ints::split_config(
+            Some(plugin.schema()),
+            &row["config"],
+            sources::read_credential(data_dir, id)
+                .map_err(store)?
+                .as_ref(),
+            id,
+        );
+        let mut merged = ints::machine_values(&machine, id);
+        if let (Some(target), Some(values)) = (merged.as_object_mut(), values.as_object()) {
+            target.extend(values.clone());
+        }
+        if let (Some(target), Some(values)) = (
+            merged.as_object_mut(),
+            credential.and_then(|c| c.as_object().cloned()),
+        ) {
+            target.extend(values);
+        }
+        machine["sources"][id]["values"] = merged;
+    }
+    ints::save_machine(data_dir, &machine)?;
     let Some(path) = path else {
         return Ok(());
     };
@@ -237,17 +308,17 @@ mod tests {
     }
 
     #[test]
-    fn apply_seeds_sources_common_and_poll_interval() {
+    fn apply_seeds_sources_and_machine_values() {
         let dir = temp_dir("apply");
         let local = db();
         let config = ProjectConfig::parse(
             r#"{
                 "server": {"poll_interval_seconds": 300},
                 "integrations": {
-                    "common": {"python": "python3.11", "zentao_bugs_script": "/bugs.py"},
+                    "common": {"python": "python3.11"},
                     "sources": [{
-                        "id": "zentao_bugs:me", "kind": "zentao_bugs", "name": "我的 Bug",
-                        "config": {"type": "assignedTo", "limit": 20}
+                        "id": "aws:pif", "plugin_id": "aws.pif", "name": "PIF",
+                        "config": {"state": "all", "limit": 20, "python": "/usr/bin/python3.11"}
                     }]
                 }
             }"#,
@@ -259,102 +330,38 @@ mod tests {
         assert_eq!(settings.poll_interval_seconds, 300);
         assert_eq!(settings.integration_common["python"], json!("python3.11"));
 
-        let source = sources::get(&local, "zentao_bugs:me")
+        let source = qs_store::sources::get(&local, "aws:pif")
             .expect("get")
-            .expect("source");
-        assert_eq!(source["name"], json!("我的 Bug"));
-        assert_eq!(source["config"]["limit"], json!(20));
-        assert!(
-            source["config_schema"]["properties"]["python"]["x-common"] == json!(true),
-            "apply 后 schema 应带上 x-common"
-        );
-
-        // 再跑一次是幂等的（不因已存在而报错）。
-        apply(&local, &dir, &config).expect("apply twice");
+            .expect("exists");
+        assert_eq!(source["kind"], json!("aws.pif"));
+        assert_eq!(source["config"]["state"], json!("all"));
+        assert_eq!(source["config"]["python"], Value::Null);
+        let machine = ints::machine_values(&ints::load_machine(&dir), "aws:pif");
+        assert_eq!(machine["python"], json!("/usr/bin/python3.11"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn compose_hoists_common_fields_and_reads_credentials() {
-        let dir = temp_dir("compose");
+    fn persist_keeps_project_file_free_of_locators() {
+        let dir = temp_dir("persist");
         let local = db();
-        let templates = templates();
-        let schema_of = |kind: &str| {
-            templates
-                .iter()
-                .find(|template| template.kind == kind)
-                .expect("template")
-                .schema
-                .clone()
-        };
-        let pif = json!({
-            "id": "pif:me", "kind": "pif", "name": "PIF", "enabled": true,
-            "config_schema": schema_of("pif"),
-            "config": {"state": "unread", "python": "python3", "script": "/s/pif.py"},
-        });
-        sources::create(&local, &pif, &dir).expect("create pif");
-        let gitlab = json!({
-            "id": "gitlab:open-aws", "kind": "gitlab", "name": "GitLab", "enabled": false,
-            "config_schema": schema_of("gitlab"),
-            "config": {
-                "base_url": "https://gitlab.example.com",
-                "project_id": "42",
-                "timeout_ms": 5000
-            },
-            "credentials": {"token": "glpat-secret"},
-        });
-        sources::create(&local, &gitlab, &dir).expect("create gitlab");
-
-        let server = ServerConfig {
-            addr: Some("127.0.0.1:8787".to_owned()),
-            token: None,
-            data_dir: None,
-            poll_interval_seconds: None,
-        };
-        let config = compose(&local, &dir, &server).expect("compose");
-        let pif = config
-            .integrations
-            .sources
-            .iter()
-            .find(|source| source.id == "pif:me")
-            .expect("pif");
-        assert_eq!(pif.config, json!({"state": "unread"}));
-        assert_eq!(config.integrations.common["python"], json!("python3"));
-        assert_eq!(config.integrations.common["pif_script"], json!("/s/pif.py"));
-        let gitlab = config
-            .integrations
-            .sources
-            .iter()
-            .find(|source| source.id == "gitlab:open-aws")
-            .expect("gitlab");
-        assert_eq!(gitlab.credential["token"], json!("glpat-secret"));
-        // 第一个源的 timeout_ms 被上提，第二个源保留自己的显式值。
-        assert_eq!(config.integrations.common["timeout_ms"], json!(5000));
-        assert_eq!(config.server.poll_interval_seconds, Some(0));
-
-        // 回写 + 重新解析 + apply 到空库：配置能完整复活。
+        let config = ProjectConfig::parse(
+            r#"{"integrations": {"sources": [{
+                "id": "aws:pif", "plugin_id": "aws.pif", "name": "PIF",
+                "config": {"state": "all", "aws_pif_script": "/tmp/pif.py"}
+            }]}}"#,
+        )
+        .expect("parse");
+        apply(&local, &dir, &config).expect("apply");
         let path = dir.join("config/qs.config.json");
-        persist(&local, &dir, Some(&path), &server).expect("persist");
-        let reloaded = ProjectConfig::read(&path).expect("read").expect("some");
-        let fresh = db();
-        apply(&fresh, &dir, &reloaded).expect("apply");
-        let revived = sources::get(&fresh, "pif:me")
-            .expect("get")
-            .expect("source");
-        assert_eq!(revived["config"], json!({"state": "unread"}));
-        let revived_gitlab = sources::get(&fresh, "gitlab:open-aws")
-            .expect("get")
-            .expect("gitlab");
-        assert_eq!(revived_gitlab["has_credential"], json!(true));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn persist_without_path_is_noop() {
-        let dir = temp_dir("noop");
-        let local = db();
-        persist(&local, &dir, None, &ServerConfig::default()).expect("noop");
-        assert!(!dir.join("config/qs.config.json").exists());
+        persist(&local, &dir, Some(&path), &ServerConfig::default()).expect("persist");
+        let raw = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            !raw.contains("/tmp/pif.py"),
+            "机器路径不能进项目配置：{raw}"
+        );
+        let machine = ints::machine_values(&ints::load_machine(&dir), "aws:pif");
+        assert_eq!(machine["aws_pif_script"], json!("/tmp/pif.py"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

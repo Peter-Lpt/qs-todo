@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  qs-todo 菜单栏模板图（设计稿 / 风格基准）。
+
+  网格：18×18pt（画布 = NSStatusItem 的 TRAY_ICON_POINTS），@2x 导出 36×36px。
+  图形：圆角方框 + 勾，纯描边；全图只有一条线宽 = 1.5pt（@2x 3px）。
+        图形占 14×14pt（外沿 2 → 16），四周留白 2pt。
+  颜色：纯黑 #000000，靠 alpha 成形；macOS 会按明暗主题自动反色（NSImage.setTemplate）。
+  对应脚本：scripts/gen-app-icon.py 的 TRAY_* 常量 / CHECK_PTS（改这里就必须同步改常量）。
+  同一勾形也出现在 app-icon.svg（d 属性逐字一致），两个图标因此共享一套风格。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
+  <g id="tray" fill="none" stroke="#000000" stroke-width="1.5"
+     stroke-linecap="round" stroke-linejoin="round">
+    <!-- 外沿 2..16（14pt）；描边居中在 2.75..15.25 的中线上，圆角 3.2pt -->
+    <rect id="frame" x="2.75" y="2.75" width="12.5" height="12.5" rx="3.2"/>
+    <path id="check" d="M5.5 8.9 L8.05 11.45 L12.55 6.55"/>
+  </g>
+</svg>

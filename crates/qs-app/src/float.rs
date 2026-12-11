@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use cpui::{Color, IconName, Key, Options, Rect, Sizing, Style, Ui, Window};
+use cpui::{Color, CursorIcon, IconName, Key, Options, Rect, Sizing, Style, Ui, Window};
 
 use crate::app::source_created_at;
 use crate::client::{InboxItem, TaskItem};
@@ -89,6 +89,12 @@ pub struct FloatState {
     pub draft: String,
     /// 「记一笔」输入是否展开：默认收起，header 上只留一个 + 图标（用户要求不占列表空间）。
     pub capture_open: bool,
+    /// 行内改标题：`(任务 id, 草稿)`；三击标题进入，Enter 提交、Esc 取消。
+    pub editing: Option<(String, String)>,
+    /// header 右侧「待分诊」开关：只切换列表内容，不影响数据范围（全部/工作/个人）。
+    pub triage_only: bool,
+    /// 最近一次「双击复制标题」的时刻：脚注用它显示 1.4s 的小提示，代替整块 toast。
+    pub copied_at: Option<Instant>,
     /// 尺寸落盘节流状态（纯内存）。
     sized: SizeSettle,
 }
@@ -100,6 +106,11 @@ struct SizeSettle {
 }
 
 impl FloatState {
+    /// 刚复制过标题（脚注小提示的显示窗口；比系统 toast 轻，不遮列表）。
+    pub fn copied_recent(&self) -> bool {
+        self.copied_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(1400))
+    }
     /// 记录当前窗口尺寸：稳定 `SIZE_SETTLE` 后、且与已存值差超过 1px 时返回待落盘尺寸。
     ///
     /// 拖动过程中尺寸每帧变化 → `since` 反复重置 → 不写盘；松手静置 300ms 后落盘一次。
@@ -149,6 +160,8 @@ pub struct FloatData<'a> {
     pub total: usize,
     /// 未分诊消息（悬浮窗里可直接「转成今日待办」）。
     pub inbox: &'a [InboxItem],
+    /// 最近解决（最多 3 条）：底部一列，点一下撤回。
+    pub done: &'a [TaskItem],
     /// 数据范围（设置项，决定 header 的范围 chip 与紧凑条标签）。
     pub scope: FloatScope,
     /// 列表排序（跟今日页同一个设置：手动 / 创建↓ / 创建↑）。
@@ -180,6 +193,13 @@ pub enum FloatAction {
     Hide,
     /// 用系统浏览器打开原文链接（`GuiApp` 侧 `open_url`）。
     OpenUrl(String),
+    /// 复制标题（双击标题）。
+    CopyTitle(String),
+    /// 行内改标题（三击标题后回车）。
+    Rename {
+        id: String,
+        title: String,
+    },
 }
 
 /// `Options`：无边框 + 透明 + 置顶 + 不抢焦点 + 原生可拖拽改大小。
@@ -283,6 +303,38 @@ fn scope_chip(ui: &mut Ui<'_>, label: &str, fg: Color, bg: Color) {
     });
 }
 
+/// header 的「待分诊」开关：选中态与主窗 segmented 一致（白底 + 细线），不用实心主色，
+/// 否则在小窗里像一枚 CTA 按钮，和整体轻量列表冲突。
+fn triage_chip(ui: &mut Ui<'_>, label: &str, active: bool) -> bool {
+    let (fg, bg) = if active {
+        (theme::text(), theme::surface())
+    } else {
+        (theme::text2(), theme::inset())
+    };
+    let mut row = ui.row().h(18.0).px(6.0).rounded(4.0).bg(bg).items_center();
+    if active {
+        row = row.border(1.0, theme::line());
+    }
+    let (_, response) = row
+        .hover(|style| style.bg(theme::hover()))
+        .children_with_response(|ui| {
+            ui.text(label).text_size(10.5).text_color(fg).truncate();
+        });
+    if response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    response.clicked()
+}
+
+/// 「待分诊」chip 文案：有待处理时带条数，空着时不带数字。
+pub fn triage_label(inbox_len: usize) -> String {
+    if inbox_len == 0 {
+        "待分诊".to_owned()
+    } else {
+        format!("待分诊 {inbox_len}")
+    }
+}
+
 /// 优先级徽标的颜色（与主窗 `priority_color` 同一口径）。
 fn priority_color(level: &str) -> Color {
     match level {
@@ -321,6 +373,9 @@ fn card(ui: &mut Ui<'_>, state: &mut FloatState, data: &FloatData<'_>) -> Option
         if let Some(next) = capture_row(ui, state) {
             action = Some(next);
         }
+    } else if ui.key_pressed(Key::Escape) {
+        // 行内改标题的 Esc 取消：没有输入框展开时也要能退出，避免卡在编辑态。
+        state.editing = None;
     }
     hairline(ui, 12.0);
     let narrow = ui.window_size().0 < 300.0;
@@ -337,6 +392,25 @@ fn card(ui: &mut Ui<'_>, state: &mut FloatState, data: &FloatData<'_>) -> Option
         .children(|ui| {
             // 组与组之间 8px，组内行间 0：节奏靠组头和小圆角 hover 底，不靠每行一张卡。
             ui.column().w_fill().gap(8.0).children(|ui| {
+                if state.triage_only {
+                    // 待分诊视图：只留未分诊消息，处理完即消失；空态提示去主窗消息页。
+                    if inbox.is_empty() {
+                        empty_state(
+                            ui,
+                            IconName::Inbox,
+                            "没有待分诊",
+                            "新来源的消息会先出现在这里",
+                        );
+                    } else {
+                        ui.column().w_fill().children(|ui| {
+                            group_head(ui, "待分诊", inbox.len());
+                            for item in &inbox {
+                                triage_row(ui, item, data, &mut action);
+                            }
+                        });
+                    }
+                    return;
+                }
                 if tasks.is_empty() {
                     empty_state(
                         ui,
@@ -349,7 +423,18 @@ fn card(ui: &mut Ui<'_>, state: &mut FloatState, data: &FloatData<'_>) -> Option
                     ui.column().w_fill().children(|ui| {
                         group_head(ui, &tag, items.len());
                         for item in items {
-                            if let Some(next) = task_row(ui, item, data, narrow, wide) {
+                            if let Some(next) = task_row(ui, state, item, data, narrow, wide) {
+                                action = Some(next);
+                            }
+                        }
+                    });
+                }
+                if !data.done.is_empty() {
+                    // 最近解决：只放 3 条，行内点一下就撤回（误点完成的最短路径）。
+                    ui.column().w_fill().children(|ui| {
+                        group_head(ui, "最近解决", data.done.len());
+                        for item in data.done {
+                            if let Some(next) = done_row(ui, item) {
                                 action = Some(next);
                             }
                         }
@@ -390,12 +475,23 @@ fn card(ui: &mut Ui<'_>, state: &mut FloatState, data: &FloatData<'_>) -> Option
         .gap(6.0)
         .items_center()
         .children(|ui| {
-            ui.text(format_args!("共 {} 条待办", data.tasks.len()))
+            let footer = if state.triage_only {
+                format!("共 {} 条待分诊", data.inbox.len())
+            } else {
+                format!("共 {} 条待办", data.tasks.len())
+            };
+            ui.text(footer)
                 .text_size(10.0)
                 .text_color(theme::text3())
                 .truncate();
             ui.spacer();
-            if let Some(time) = short_time(data.as_of) {
+            if state.copied_recent() {
+                // 复制反馈收在脚注里：10px 小字，不弹整块 toast。
+                ui.text("已复制标题")
+                    .text_size(10.0)
+                    .text_color(theme::accent())
+                    .truncate();
+            } else if let Some(time) = short_time(data.as_of) {
                 ui.text(format_args!("更新 {time}"))
                     .text_size(10.0)
                     .text_color(theme::text3())
@@ -542,7 +638,7 @@ fn header(ui: &mut Ui<'_>, state: &mut FloatState, data: &FloatData<'_>) -> Opti
                     .layout_priority(1.0);
             }
             if fit.date {
-                // 320–399 只放「12/10」，>=400 才加星期，别让日期把范围 chip 挤到换行。
+                // 320–399 只放「12月10日」，>=400 才加星期，别让日期把范围 chip 挤到换行。
                 let weekday = if width >= 400.0 {
                     weekday_label(data.as_of)
                 } else {
@@ -560,6 +656,13 @@ fn header(ui: &mut Ui<'_>, state: &mut FloatState, data: &FloatData<'_>) -> Opti
                     .layout_priority(0.0);
             }
             scope_chip(ui, data.scope.label(), tint, tint_bg);
+            // 待分诊开关放在范围 chip 右边：点一下整窗只看未分诊消息，再点回来。
+            if width >= 300.0 {
+                let label = triage_label(data.inbox.len());
+                if triage_chip(ui, &label, state.triage_only) {
+                    state.triage_only = !state.triage_only;
+                }
+            }
             if fit.title
                 && let Some((text, color)) = counts
             {
@@ -629,6 +732,7 @@ pub fn header_counts(data: &FloatData<'_>) -> Option<(String, Color)> {
 /// 行尾的「原文」「推迟」也只在 hover 该行时才出现，不 hover 时把宽度还给标题。
 fn task_row(
     ui: &mut Ui<'_>,
+    state: &mut FloatState,
     item: &TaskItem,
     data: &FloatData<'_>,
     narrow: bool,
@@ -682,14 +786,45 @@ fn task_row(
                             FloatAction::Complete(item.id.clone())
                         });
                     }
-                    if done {
-                        ui.rich_text::<()>(|t| {
-                            t.text(&item.title).line_through().muted();
-                        })
-                        .truncate()
-                        .w_fill();
+                    let editing = state.editing.as_ref().is_some_and(|(id, _)| id == &item.id);
+                    if editing {
+                        if let Some((_, text)) = state.editing.as_mut() {
+                            let submitted =
+                                ui.text_input(text).small().w_fill().autofocus().submitted();
+                            if submitted {
+                                let title = text.trim().to_owned();
+                                if !title.is_empty() && title != item.title {
+                                    action = Some(FloatAction::Rename {
+                                        id: item.id.clone(),
+                                        title,
+                                    });
+                                }
+                                state.editing = None;
+                            }
+                        }
+                    } else if done {
+                        // 纯文本不是命中目标：套一层 respond 容器，双击才收得到。
+                        let (_, response) = ui.row().w_fill().children_with_response(|ui| {
+                            ui.rich_text::<()>(|t| {
+                                t.text(&item.title).line_through().muted();
+                            })
+                            .truncate()
+                            .w_fill();
+                        });
+                        // 已完成行不抢双击：勾选框就是撤回入口；双击复制标题仍保留。
+                        if response.double_clicked() {
+                            action = Some(FloatAction::CopyTitle(item.title.clone()));
+                        }
                     } else {
-                        ui.text(&item.title).text_size(12.5).w_fill().truncate();
+                        let (_, response) = ui.row().w_fill().children_with_response(|ui| {
+                            ui.text(&item.title).text_size(12.5).w_fill().truncate();
+                        });
+                        // 三击 → 改成行内输入框；双击 → 复制标题（不进编辑，避免误触）。
+                        if response.clicks() == 3 {
+                            state.editing = Some((item.id.clone(), item.title.clone()));
+                        } else if response.double_clicked() {
+                            action = Some(FloatAction::CopyTitle(item.title.clone()));
+                        }
                     }
                     if item.executing {
                         running_dot(ui, 8.0);
@@ -703,6 +838,10 @@ fn task_row(
                             && ui_kit::icon_button(ui, IconName::ExternalLink, "打开原文").clicked()
                         {
                             action = Some(FloatAction::OpenUrl(url.clone()));
+                        }
+                        // 显式入口：不需要知道手势也能改标题/复制标题（三击/双击仍保留）。
+                        if !done && ui_kit::icon_button(ui, IconName::Edit, "改标题").clicked() {
+                            state.editing = Some((item.id.clone(), item.title.clone()));
                         }
                         if !done
                             && !narrow
@@ -765,6 +904,38 @@ fn inline_meta(ui: &mut Ui<'_>, item: &TaskItem, data: &FloatData<'_>, wide: boo
     }
 }
 
+/// 最近解决行：勾选态 + 删除线标题；整行点击即撤回（不额外加按钮）。
+fn done_row(ui: &mut Ui<'_>, item: &TaskItem) -> Option<FloatAction> {
+    let mut action = None;
+    let (_, response) = ui
+        .row()
+        .w_fill()
+        .h(ROW_HEIGHT)
+        .px(6.0)
+        .gap(6.0)
+        .items_center()
+        .rounded(ROW_RADIUS)
+        .hover(|style| style.bg(theme::float_row_hover()))
+        .children_with_response(|ui| {
+            ui.icon(IconName::SquareCheck)
+                .size(13.0)
+                .text_color(theme::green().alpha(0.65));
+            ui.rich_text::<()>(|t| {
+                t.text(&item.title).line_through().muted();
+            })
+            .truncate()
+            .w_fill();
+            ui.text("撤回").text_size(10.5).text_color(theme::text3());
+        });
+    if response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    if response.clicked() {
+        action = Some(FloatAction::Reopen(item.id.clone()));
+    }
+    action
+}
+
 /// 待分诊一行：`来源图标 #编号 标题 [原文] [转今日] [×]`（与待办同列，处理完即消失）。
 ///
 /// 和任务行同一套「无卡片」语言：透明底 + hover 圆角浅底；转今日 / 判无效是这一行的
@@ -809,7 +980,7 @@ fn triage_row(
                     {
                         *action = Some(FloatAction::OpenUrl(url.clone()));
                     }
-                    if ui.button("转今日").small().primary().clicked() {
+                    if ui.button("转今日").small().link().clicked() {
                         *action = Some(FloatAction::TriageToday {
                             item_id: item.id.clone(),
                             title: item.title.clone(),
@@ -1115,12 +1286,12 @@ fn capped(count: usize) -> usize {
     count.min(99)
 }
 
-/// `2026-12-08T...` → `12/8`。
+/// `2026-12-08T...` → `12月8日`（中文日期，避免被误读成「12/8 个待办」）。
 pub fn short_date(as_of: &str) -> String {
     if as_of.len() >= 10 && &as_of[4..5] == "-" {
         let month = &as_of[5..7];
         let day = as_of[8..10].trim_start_matches('0');
-        return format!("{}/{}", month.trim_start_matches('0'), day);
+        return format!("{}月{}日", month.trim_start_matches('0'), day);
     }
     "今日".to_owned()
 }
@@ -1181,6 +1352,8 @@ mod tests {
             url: None,
             description: None,
             sort: None,
+            completed_at: None,
+            done_source: None,
             ext: serde_json::json!({}),
         }
     }
@@ -1278,7 +1451,7 @@ mod tests {
 
     #[test]
     fn short_date_and_weekday_labels() {
-        assert_eq!(short_date("2026-12-08T10:00:00Z"), "12/8");
+        assert_eq!(short_date("2026-12-08T10:00:00Z"), "12月8日");
         assert_eq!(weekday_label("2026-12-08T10:00:00Z"), "周二");
         assert_eq!(weekday_label("2026-12-07"), "周一");
         assert_eq!(weekday_label("not-a-date"), "");
@@ -1290,6 +1463,7 @@ mod tests {
             as_of,
             total: tasks.len(),
             inbox: &[],
+            done: &[],
             scope: FloatScope::All,
             sort: SortMode::Manual,
             source_icons: Box::leak(Box::new(icons())),
@@ -1309,7 +1483,7 @@ mod tests {
         let data = float_data(&tasks, "2026-12-09T09:00:00Z");
         let labels = compact_labels(&data);
 
-        assert_eq!(labels.date, "12/9");
+        assert_eq!(labels.date, "12月9日");
         assert_eq!(labels.scope, None);
         assert_eq!(labels.overdue.as_deref(), Some("超期 2"));
         assert_eq!(labels.todo.as_deref(), Some("5 待办"));
@@ -1332,7 +1506,7 @@ mod tests {
         assert_eq!(labels.todo, None);
         assert_eq!(labels.running, None);
         assert_eq!(labels.hint, Some("今日空"));
-        assert_eq!(labels.texts(), vec!["12/9", "今日空"]);
+        assert_eq!(labels.texts(), vec!["12月9日", "今日空"]);
     }
 
     #[test]
@@ -1358,7 +1532,7 @@ mod tests {
         assert_eq!(labels.running.as_deref(), Some("跑 99"));
         assert_eq!(
             labels.texts(),
-            vec!["12/9", "工作", "超期 99", "99 待办", "跑 99"]
+            vec!["12月9日", "工作", "超期 99", "99 待办", "跑 99"]
         );
     }
 
@@ -1474,6 +1648,7 @@ mod tests {
             as_of: "",
             total: 0,
             inbox: &[],
+            done: &[],
             scope: FloatScope::All,
             sort: SortMode::Manual,
             source_icons: &overrides,
@@ -1508,6 +1683,12 @@ mod tests {
         let (_, color) = header_counts(&float_data(&running, as_of)).expect("跑 1");
         assert_eq!(color, theme::green());
         assert_eq!(header_counts(&float_data(&idle, as_of)), None);
+    }
+
+    #[test]
+    fn triage_label_shows_count_only_when_present() {
+        assert_eq!(triage_label(0), "待分诊");
+        assert_eq!(triage_label(4), "待分诊 4");
     }
 
     #[test]

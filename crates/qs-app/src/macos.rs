@@ -12,12 +12,14 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Dock / .app 图标素材（1024×1024，`scripts/gen-app-icon.py` 生成）。
+/// Dock / .app 图标素材（1024×1024 彩色品牌图，`scripts/gen-app-icon.py` 生成）；
+/// 设计稿在 `assets/icon-src/app-icon.svg`（squircle 蓝底 + 白勾）。
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
-/// 菜单栏模板图素材（36×36 纯黑 + alpha，同上脚本生成）。
+/// 菜单栏模板图素材（18×18pt 画布 @2x = 36×36，纯黑 + alpha，同上脚本生成）；
+/// 设计稿在 `assets/icon-src/tray-template.svg`（1.5pt 描边圆角方框 + 勾）。
 #[cfg(target_os = "macos")]
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
-/// 菜单栏模板图按 18pt 显示（素材 36px，Retina 下清晰）。
+/// 菜单栏模板图按 18pt 显示（素材 36px，正好 Retina @2x；非 Retina 由 AppKit 缩放）。
 #[cfg(target_os = "macos")]
 const TRAY_ICON_POINTS: f64 = 18.0;
 

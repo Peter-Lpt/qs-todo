@@ -4,16 +4,17 @@
 //! 字段来源必须在注释里标官方文档 URL（不许编造未核实字段）。
 
 pub mod bridge;
+pub mod github;
 pub mod gitlab;
 pub mod pif;
 pub mod wps;
 pub mod zentao;
-pub mod zentao_bugs;
+pub mod zentao_mybugs;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::config::{Config, clamp, integer_or};
 use crate::error::AdapterError;
@@ -67,36 +68,6 @@ fn external_path_or(
     Err(AdapterError::config(format!(
         "未配置 {field}（外部命令路径）：请在集成配置里填写，或设置环境变量 {env}；两者都缺无法执行（支持 ~ 展开）"
     )))
-}
-
-/// 三份本机 CLI 桥接 schema 共用的 `python` 字段。
-pub(crate) fn python_property() -> Value {
-    json!({
-        "type": "string",
-        "x-common": true,
-        "description": "Python 解释器（脚本用标准库，python3 即可）",
-        "default": "python3"
-    })
-}
-
-/// 三份 schema 共用的 `timeout_ms` 字段；`hint` 描述单次调用的语义。
-pub(crate) fn timeout_property(default: i64, hint: &str) -> Value {
-    json!({
-        "type": "integer",
-        "x-common": true,
-        "description": format!("{hint}（毫秒），默认 {default}，夹到 [100, 30000]"),
-        "default": default
-    })
-}
-
-/// 外部命令路径字段：默认留空，运行时回落到环境变量；两者都缺时报配置错。
-pub(crate) fn external_path_property(hint: &str, env: &str) -> Value {
-    json!({
-        "type": "string",
-        "x-common": true,
-        "description": format!("{hint}：留空读环境变量 {env}；两者都缺则报配置错（支持 ~ 展开）"),
-        "default": ""
-    })
 }
 
 /// 进程级共享传输层：`reqwest::blocking::Client` 自带 tokio runtime，
@@ -283,6 +254,7 @@ pub(crate) fn local_ts(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::error::FailureKind;
+    use serde_json::json;
 
     #[test]
     fn external_path_prefers_config_then_env_then_errors() {

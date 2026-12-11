@@ -1,4 +1,8 @@
-//! 项目级配置（`config/qs.config.json`，版本 `qs.config.v1`）。
+//! 项目级配置（`config/qs.config.json`，当前版本 `qs.config.v2`）。
+//!
+//! v2（ADR-0023）：`kind` 更名 `plugin_id`（仍接受 v1 的 `kind` 作为读入别名）；
+//! `integrations.common` 保留为项目层共享默认值；凭据仍只建议通过 GUI/凭据文件维护。
+//! 读入兼容 v1，写回一律 v2（升级由 qs-store 的迁移负责备份与回滚）。
 //!
 //! 目标（ADR-0020）：把「跑起来需要的配置」从散落的环境变量、`local.db`、
 //! `creds/*.json` 收敛到项目目录里一份文件——跟着仓库走、可版本化；
@@ -18,8 +22,10 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{ErrorCode, QsError, Result};
 
-/// 配置文件版本。
-pub const VERSION: &str = "qs.config.v1";
+/// 当前写回版本。
+pub const VERSION: &str = "qs.config.v2";
+/// 仍可读入的旧版本。
+pub const LEGACY_VERSION: &str = "qs.config.v1";
 /// 显式指定配置文件的环境变量。
 pub const FILE_ENV: &str = "QS_CONFIG";
 /// 相对项目根的默认位置。
@@ -30,19 +36,45 @@ pub const EXAMPLE_RELATIVE_PATH: &str = "config/qs.config.example.json";
 pub const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8787";
 
 /// 一份完整的项目配置。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProjectConfig {
     pub server: ServerConfig,
     pub integrations: IntegrationsConfig,
+    /// 顶层未知键（向前兼容：读入保留、写回原样，不因新字段报错）。
+    pub extra: Value,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            integrations: IntegrationsConfig::default(),
+            extra: json!({}),
+        }
+    }
 }
 
 /// 服务端运行参数（`QS_ADDR` / `QS_TOKEN` / `QS_DATA_DIR` / 自动拉取周期）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     pub addr: Option<String>,
     pub token: Option<String>,
     pub data_dir: Option<String>,
     pub poll_interval_seconds: Option<i64>,
+    /// `server` 下未知键（原样保留）。
+    pub extra: Value,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            addr: None,
+            token: None,
+            data_dir: None,
+            poll_interval_seconds: None,
+            extra: json!({}),
+        }
+    }
 }
 
 /// 集成配置：通用段 + 每个源自己的配置（含凭据）。
@@ -51,6 +83,8 @@ pub struct IntegrationsConfig {
     /// 通用配置对象（`script`/`python`/`cli`/`timeout_ms` 这类所有源共享的取值）。
     pub common: Value,
     pub sources: Vec<SourceConfig>,
+    /// `integrations` 下未知键（原样保留）。
+    pub extra: Value,
 }
 
 impl Default for IntegrationsConfig {
@@ -58,6 +92,7 @@ impl Default for IntegrationsConfig {
         Self {
             common: json!({}),
             sources: Vec::new(),
+            extra: json!({}),
         }
     }
 }
@@ -66,13 +101,16 @@ impl Default for IntegrationsConfig {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourceConfig {
     pub id: String,
-    pub kind: String,
+    /// 插件 id（如 `zentao.mybugs`；v1 里叫 `kind`，读入时兼容）。
+    pub plugin_id: String,
     pub name: String,
     pub enabled: bool,
     /// 源的专有配置（不含通用键；通用键在 `integrations.common`）。
     pub config: Value,
     /// 凭据内容；非空时写到 `<data_dir>/creds/<id>.json`（0600）。
     pub credential: Value,
+    /// 源对象里的未知键（原样保留，向前兼容）。
+    pub extra: Value,
 }
 
 impl ProjectConfig {
@@ -85,11 +123,19 @@ impl ProjectConfig {
             .ok_or_else(|| invalid("config root must be an object"))?;
         if let Some(version) = obj.get("version").and_then(Value::as_str)
             && version != VERSION
+            && version != LEGACY_VERSION
         {
-            return Err(invalid(format!("expect {VERSION}, got {version}")));
+            return Err(invalid(format!(
+                "expect {VERSION} (or legacy {LEGACY_VERSION}), got {version}"
+            )));
         }
-        reject_unknown(obj, &["version", "server", "integrations"])?;
-
+        let mut extra = Map::new();
+        for (key, value) in obj {
+            if key != "server" && key != "integrations" && key != "version" && !key.starts_with('_')
+            {
+                extra.insert(key.clone(), value.clone());
+            }
+        }
         let server = match obj.get("server") {
             None | Some(Value::Null) => ServerConfig::default(),
             Some(value) => parse_server(value)?,
@@ -101,6 +147,7 @@ impl ProjectConfig {
         Ok(ProjectConfig {
             server,
             integrations,
+            extra: Value::Object(extra),
         })
     }
 
@@ -152,6 +199,11 @@ impl ProjectConfig {
         if let Some(value) = self.server.poll_interval_seconds {
             server.insert("poll_interval_seconds".into(), json!(value));
         }
+        if let Some(extra) = self.server.extra.as_object() {
+            for (key, value) in extra {
+                server.insert(key.clone(), value.clone());
+            }
+        }
         let common = if self.integrations.common.is_null() {
             json!({})
         } else {
@@ -163,11 +215,24 @@ impl ProjectConfig {
             .iter()
             .map(SourceConfig::to_value)
             .collect::<Vec<_>>();
-        json!({
-            "version": VERSION,
-            "server": Value::Object(server),
-            "integrations": {"common": common, "sources": sources},
-        })
+        let mut integrations = Map::new();
+        integrations.insert("common".into(), common);
+        integrations.insert("sources".into(), Value::Array(sources));
+        if let Some(extra) = self.integrations.extra.as_object() {
+            for (key, value) in extra {
+                integrations.insert(key.clone(), value.clone());
+            }
+        }
+        let mut root = Map::new();
+        root.insert("version".into(), json!(VERSION));
+        root.insert("server".into(), Value::Object(server));
+        root.insert("integrations".into(), Value::Object(integrations));
+        if let Some(extra) = self.extra.as_object() {
+            for (key, value) in extra {
+                root.insert(key.clone(), value.clone());
+            }
+        }
+        Value::Object(root)
     }
 }
 
@@ -175,12 +240,17 @@ impl SourceConfig {
     fn to_value(&self) -> Value {
         let mut row = Map::new();
         row.insert("id".into(), json!(self.id));
-        row.insert("kind".into(), json!(self.kind));
+        row.insert("plugin_id".into(), json!(self.plugin_id));
         row.insert("name".into(), json!(self.name));
         row.insert("enabled".into(), json!(self.enabled));
         row.insert("config".into(), non_null_object(&self.config));
         if !is_empty_object(&self.credential) {
             row.insert("credential".into(), self.credential.clone());
+        }
+        if let Some(extra) = self.extra.as_object() {
+            for (key, value) in extra {
+                row.insert(key.clone(), value.clone());
+            }
         }
         Value::Object(row)
     }
@@ -190,7 +260,7 @@ impl SourceConfig {
 pub fn example() -> Value {
     json!({
         "version": VERSION,
-        "_readme": "复制本文件为 qs.config.json（已在 .gitignore）；写入真实凭据后不要再提交。",
+        "_readme": "复制本文件为 qs.config.json（已在 .gitignore）。凭据不要写进本文件：用 GUI 或用凭据文件；本机路径写进 <data_dir>/machine.json。",
         "server": {
             "addr": DEFAULT_HTTP_ADDR,
             "token": "",
@@ -198,23 +268,22 @@ pub fn example() -> Value {
             "poll_interval_seconds": 0
         },
         "integrations": {
+            "_note": "项目层共享默认值（团队可提交）；源实例的 config 覆盖这里；机器层 locator 永远覆盖。",
             "common": {
-                "_note": "所有源共享的取值；源自己的 config 里同名键优先，留空则用下面这些。",
                 "timeout_ms": 10000,
-                "python": "python3",
-                "pif_script": "",
-                "zentao_bugs_script": "",
-                "wps_cli": "wps365",
-                "wps_resolve_script": ""
+                "python": "python3"
             },
             "sources": [
                 {
-                    "id": "zentao:open-aws",
-                    "kind": "zentao",
-                    "name": "禅道",
+                    "id": "zentao:mybugs",
+                    "plugin_id": "zentao.mybugs",
+                    "name": "禅道我的 Bug",
                     "enabled": false,
-                    "config": {"base_url": "http://zentao.example.com"},
-                    "credential": {"token": ""}
+                    "config": {
+                        "base_url": "https://zentao.example.com",
+                        "type": "assignedTo",
+                        "account": "your-name"
+                    }
                 }
             ]
         }
@@ -253,7 +322,16 @@ fn parse_server(value: &Value) -> Result<ServerConfig> {
     let obj = value
         .as_object()
         .ok_or_else(|| invalid("server must be an object"))?;
-    reject_unknown(obj, &["addr", "token", "data_dir", "poll_interval_seconds"])?;
+    let mut extra = Map::new();
+    for (key, value) in obj {
+        if !matches!(
+            key.as_str(),
+            "addr" | "token" | "data_dir" | "poll_interval_seconds"
+        ) && !key.starts_with('_')
+        {
+            extra.insert(key.clone(), value.clone());
+        }
+    }
     let text = |key: &str| -> Result<Option<String>> {
         match obj.get(key) {
             None | Some(Value::Null) => Ok(None),
@@ -279,6 +357,7 @@ fn parse_server(value: &Value) -> Result<ServerConfig> {
         token: text("token")?,
         data_dir: text("data_dir")?.filter(|value| !value.is_empty()),
         poll_interval_seconds,
+        extra: Value::Object(extra),
     })
 }
 
@@ -286,7 +365,12 @@ fn parse_integrations(value: &Value) -> Result<IntegrationsConfig> {
     let obj = value
         .as_object()
         .ok_or_else(|| invalid("integrations must be an object"))?;
-    reject_unknown(obj, &["common", "sources"])?;
+    let mut extra = Map::new();
+    for (key, value) in obj {
+        if key != "common" && key != "sources" && !key.starts_with('_') {
+            extra.insert(key.clone(), value.clone());
+        }
+    }
     let common = match obj.get("common") {
         None | Some(Value::Null) => json!({}),
         Some(Value::Object(_)) => obj["common"].clone(),
@@ -308,17 +392,27 @@ fn parse_integrations(value: &Value) -> Result<IntegrationsConfig> {
     } else if obj.get("sources").is_some_and(|v| !v.is_null()) {
         return Err(invalid("integrations.sources must be an array"));
     }
-    Ok(IntegrationsConfig { common, sources })
+    Ok(IntegrationsConfig {
+        common,
+        sources,
+        extra: Value::Object(extra),
+    })
 }
 
 fn parse_source(value: &Value) -> Result<SourceConfig> {
     let obj = value
         .as_object()
         .ok_or_else(|| invalid("each integrations.sources item must be an object"))?;
-    reject_unknown(
-        obj,
-        &["id", "kind", "name", "enabled", "config", "credential"],
-    )?;
+    let mut extra = Map::new();
+    for (key, value) in obj {
+        if !matches!(
+            key.as_str(),
+            "id" | "plugin_id" | "kind" | "name" | "enabled" | "config" | "credential"
+        ) && !key.starts_with('_')
+        {
+            extra.insert(key.clone(), value.clone());
+        }
+    }
     let text = |key: &str| -> Result<String> {
         obj.get(key)
             .and_then(Value::as_str)
@@ -327,7 +421,11 @@ fn parse_source(value: &Value) -> Result<SourceConfig> {
             .ok_or_else(|| invalid(format!("integrations.sources[].{key} is required")))
     };
     let id = text("id")?;
-    let kind = text("kind")?;
+    // v2 用 plugin_id；v1 用 kind（两者都给时以 plugin_id 为准）。
+    let plugin_id = match obj.get("plugin_id").and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
+        _ => text("kind")?,
+    };
     let name = match obj.get("name").and_then(Value::as_str) {
         Some(name) if !name.trim().is_empty() => name.to_owned(),
         _ => id.clone(),
@@ -354,26 +452,13 @@ fn parse_source(value: &Value) -> Result<SourceConfig> {
     };
     Ok(SourceConfig {
         id,
-        kind,
+        plugin_id,
         name,
         enabled,
         config,
         credential,
+        extra: Value::Object(extra),
     })
-}
-
-/// 拒绝未知键，但允许 `_` 开头的注释键。
-fn reject_unknown(obj: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
-    for key in obj.keys() {
-        if key.starts_with('_') || allowed.contains(&key.as_str()) {
-            continue;
-        }
-        return Err(invalid(format!(
-            "unknown config key `{key}` (allowed: {})",
-            allowed.join(", ")
-        )));
-    }
-    Ok(())
 }
 
 fn non_null_object(value: &Value) -> Value {
@@ -423,7 +508,7 @@ mod tests {
                 "server": {"addr": "127.0.0.1:9000", "token": "t", "poll_interval_seconds": 60},
                 "integrations": {
                     "common": {"timeout_ms": 20000, "python": "python3"},
-                    "sources": [{"id": "s1", "kind": "zentao", "config": {"base_url": "http://x"}}]
+                    "sources": [{"id": "s1", "plugin_id": "zentao.tasks", "config": {"base_url": "http://x"}}]
                 }
             }"#,
         )
@@ -444,14 +529,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_key_and_bad_types() {
-        let error = ProjectConfig::parse(r#"{"server": {"prot": 1}}"#).expect_err("reject");
+    fn keeps_unknown_keys_and_rejects_bad_types() {
+        // 向前兼容：未知键读入保留、写回原样（ADR-0024）。
+        let config = ProjectConfig::parse(r#"{"server": {"prot": 1}, "future": true}"#)
+            .expect("unknown keys tolerated");
+        assert_eq!(config.server.extra["prot"], json!(1));
+        assert_eq!(config.to_value()["future"], json!(true));
+        assert_eq!(config.to_value()["server"]["prot"], json!(1));
+
+        let error = ProjectConfig::parse(r#"{"server": {"addr": 1}}"#).expect_err("reject");
         assert_eq!(error.code, ErrorCode::InvalidConfig);
-        assert!(error.message.contains("prot"));
+        assert!(error.message.contains("addr"));
 
         let error = ProjectConfig::parse(r#"{"integrations": {"sources": [{"id": "a"}]}}"#)
             .expect_err("reject");
-        assert!(error.message.contains("kind"));
+        assert!(error.message.contains("kind") || error.message.contains("plugin_id"));
 
         let error =
             ProjectConfig::parse(r#"{"integrations": {"common": []}}"#).expect_err("reject");
@@ -476,7 +568,7 @@ mod tests {
         let config = ProjectConfig::parse(
             r#"{"server": {"token": "secret"}, "integrations": {
                 "common": {"python": "python3"},
-                "sources": [{"id": "pif:me", "kind": "pif", "config": {"state": "待办"},
+                "sources": [{"id": "pif:me", "plugin_id": "aws.pif", "config": {"state": "待办"},
                              "credential": {"token": "x"}}]
             }}"#,
         )
@@ -526,6 +618,29 @@ mod tests {
             "显式路径即使不存在也返回（由调用方决定是否报错）"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_v1_and_writes_v2() {
+        let config = ProjectConfig::parse(
+            r#"{"version": "qs.config.v1",
+                "integrations": {"sources": [{"id": "a", "kind": "gitlab", "config": {}}]}}"#,
+        )
+        .expect("v1 readable");
+        assert_eq!(config.integrations.sources[0].plugin_id, "gitlab");
+        let written = config.to_value();
+        assert_eq!(written["version"], json!("qs.config.v2"));
+        assert_eq!(
+            written["integrations"]["sources"][0]["plugin_id"],
+            json!("gitlab")
+        );
+        assert!(written["integrations"]["sources"][0].get("kind").is_none());
+    }
+
+    #[test]
+    fn rejects_future_version() {
+        let error = ProjectConfig::parse(r#"{"version": "qs.config.v9"}"#).expect_err("reject");
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
     }
 
     #[test]

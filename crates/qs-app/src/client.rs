@@ -18,6 +18,12 @@ pub struct Snapshot {
     /// 视图里的总数（`page.total`），可能大于本帧 `items`（`limit` 截断）。
     pub total: usize,
     pub stats: Value,
+    /// 最近解决的任务（悬浮窗底部「最近解决」用，最多 3 条，按 completed_at 倒序）。
+    pub done: Vec<TaskItem>,
+    /// 今日页「已完成」时间线：按 completed_at 倒序的一页（最多 60 条）。
+    pub done_history: Vec<TaskItem>,
+    /// 已完成总数（`page.total`；用于判断时间线是否被截断）。
+    pub done_total: usize,
 }
 
 /// 回收站快照（ADR-0018）：软删任务 + 删除时间，30 天后由 serve 自动清空。
@@ -96,12 +102,16 @@ pub struct TaskItem {
     pub description: Option<String>,
     /// 手动排序权重（越小越靠前；`order=manual` 视图按它排）。
     pub sort: Option<i64>,
+    /// 完成时间（ISO）；悬浮窗「最近解决」按它倒序。旧 serve 不返回时为 `None`。
+    pub completed_at: Option<String>,
+    /// 完成来源（`user` / `sync`）；自动完成的行在时间线上标「自动」。
+    pub done_source: Option<String>,
     /// 扩展位（ADR-0008）：来源元数据（如禅道 bug 的 openedDate）；非对象/缺省为 `{}`。
     pub ext: Value,
 }
 
 /// 任务视图请求的字段集：显式列全，后端默认字段集变化时来源信息也不会丢。
-const TASK_FIELDS: &str = "id,rev,title,status,priority,due_at,group_id,updated_at,executing,tags,source_id,external_id,url,description,sort,ext";
+const TASK_FIELDS: &str = "id,rev,title,status,priority,due_at,group_id,updated_at,executing,tags,source_id,external_id,url,description,sort,completed_at,done_source,ext";
 
 /// `/v1/integrations` 的内置集成模板（新建集成走模板，不再手填 JSON）。
 #[derive(Debug, Clone, PartialEq)]
@@ -256,6 +266,37 @@ impl ServeSettings {
     }
 }
 
+/// 视图响应里的 `items[]` → 任务列表（悬浮窗最近解决也复用同一解析）。
+fn tasks_from_body(body: &Value) -> Vec<TaskItem> {
+    body["items"]
+        .as_array()
+        .map(|rows| rows.iter().filter_map(TaskItem::from_json).collect())
+        .unwrap_or_default()
+}
+
+impl TaskItem {
+    fn from_json(row: &Value) -> Option<Self> {
+        Some(TaskItem {
+            id: row["id"].as_str()?.to_owned(),
+            title: row["title"].as_str()?.to_owned(),
+            status: row["status"].as_str().unwrap_or("todo").to_owned(),
+            priority: row["priority"].as_str().map(str::to_owned),
+            due_at: row["due_at"].as_str().map(str::to_owned),
+            group_id: row["group_id"].as_str().map(str::to_owned),
+            executing: row["executing"].as_bool().unwrap_or(false),
+            tags: parse_tags(row.get("tags")),
+            source_id: non_empty_str(row.get("source_id")),
+            external_id: non_empty_str(row.get("external_id")),
+            url: non_empty_str(row.get("url")),
+            description: non_empty_str(row.get("description")),
+            sort: parse_sort(row.get("sort")),
+            completed_at: non_empty_str(row.get("completed_at")),
+            done_source: non_empty_str(row.get("done_source")),
+            ext: parse_ext(row.get("ext")),
+        })
+    }
+}
+
 impl Snapshot {
     /// 从 `qs.view.v1` 响应体解析；字段缺失时给安全默认值。
     pub fn from_json(body: &Value) -> Result<Snapshot, ClientError> {
@@ -265,31 +306,7 @@ impl Snapshot {
                 body["version"]
             )));
         }
-        let items: Vec<TaskItem> = body["items"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|row| {
-                        Some(TaskItem {
-                            id: row["id"].as_str()?.to_owned(),
-                            title: row["title"].as_str()?.to_owned(),
-                            status: row["status"].as_str().unwrap_or("todo").to_owned(),
-                            priority: row["priority"].as_str().map(str::to_owned),
-                            due_at: row["due_at"].as_str().map(str::to_owned),
-                            group_id: row["group_id"].as_str().map(str::to_owned),
-                            executing: row["executing"].as_bool().unwrap_or(false),
-                            tags: parse_tags(row.get("tags")),
-                            source_id: non_empty_str(row.get("source_id")),
-                            external_id: non_empty_str(row.get("external_id")),
-                            url: non_empty_str(row.get("url")),
-                            description: non_empty_str(row.get("description")),
-                            sort: parse_sort(row.get("sort")),
-                            ext: parse_ext(row.get("ext")),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let items: Vec<TaskItem> = tasks_from_body(body);
         let total = body["page"]["total"]
             .as_u64()
             .map(|total| total as usize)
@@ -301,7 +318,30 @@ impl Snapshot {
             items,
             total,
             stats: body["stats"].clone(),
+            done: Vec::new(),
+            done_history: Vec::new(),
+            done_total: 0,
         })
+    }
+
+    /// 最近解决 + 今日页时间线：`filter.status=done` 取一页，客户端按 `completed_at` 倒序。
+    /// 悬浮窗只用前 3 条；今日页用整页（分天时间线）。旧 serve 不支持该过滤时留空，不影响主快照。
+    pub fn with_recent_done(mut self, client: &GuiClient) -> Snapshot {
+        let fields = TASK_FIELDS.replace(',', "%2C");
+        let query =
+            format!("/v1/views/tasks?limit=60&order=updated&filter.status=done&fields={fields}");
+        if let Ok(body) = client.get(&query) {
+            let mut rows = tasks_from_body(&body);
+            rows.retain(|task| task.status == "done");
+            rows.sort_by(|a, b| b.completed_at.cmp(&a.completed_at));
+            self.done_total = body["page"]["total"]
+                .as_u64()
+                .map(|total| total as usize)
+                .unwrap_or(rows.len());
+            self.done = rows.iter().take(3).cloned().collect();
+            self.done_history = rows;
+        }
+        self
     }
 }
 
@@ -807,13 +847,16 @@ impl GuiClient {
         // 保证新老后端都能用；连不上/协议错误不降级，避免把故障误当版本差异吞掉。
         let fields = TASK_FIELDS.replace(',', "%2C");
         let queries = [
-            format!("/v1/views/tasks?limit=100&order=manual&fields={fields}"),
-            format!("/v1/views/tasks?limit=100&fields={fields}"),
-            "/v1/views/tasks?limit=100".to_owned(),
+            format!("/v1/views/tasks?limit=200&order=manual&fields={fields}"),
+            format!("/v1/views/tasks?limit=200&fields={fields}"),
+            "/v1/views/tasks?limit=200".to_owned(),
         ];
         for query in &queries {
             match self.get(query) {
-                Ok(body) => return Snapshot::from_json(&body),
+                Ok(body) => {
+                    return Snapshot::from_json(&body)
+                        .map(|snapshot| snapshot.with_recent_done(self));
+                }
                 Err(ClientError::Api { .. }) if query != queries.last().expect("non-empty") => {}
                 Err(error) => return Err(error),
             }
@@ -987,7 +1030,26 @@ impl GuiClient {
 
     /// 摘要统计（最近 7 天，右栏「今日概览」与页脚）。
     pub fn summary_stats(&self) -> Result<SummaryStats, ClientError> {
-        let body = self.get("/v1/views/summary-stats?days=7")?;
+        self.summary_stats_days(7)
+    }
+
+    /// 任意窗口（1..=90）的日报统计：今日页看板一次取 90 天，客户端再切今日/昨日/本周/本季。
+    pub fn summary_stats_days(&self, days: u32) -> Result<SummaryStats, ClientError> {
+        self.summary_stats_days_tz(days, 0)
+    }
+
+    /// 按本地日界统计（`tz_offset_minutes` 为本地相对 UTC 的分钟偏移，如东八区 480）。
+    /// 缺省 0 与旧 serve 行为一致（UTC 日界）。
+    pub fn summary_stats_days_tz(
+        &self,
+        days: u32,
+        tz_offset_minutes: i32,
+    ) -> Result<SummaryStats, ClientError> {
+        let mut query = format!("/v1/views/summary-stats?days={days}");
+        if tz_offset_minutes != 0 {
+            query.push_str(&format!("&tz_offset_minutes={tz_offset_minutes}"));
+        }
+        let body = self.get(&query)?;
         SummaryStats::from_json(&body)
     }
 

@@ -24,6 +24,8 @@ pub struct CanonicalItem {
     pub url: Option<String>,
     /// 源侧状态（原样，如 `opened` / `doing`）。
     pub status: Option<String>,
+    /// canonical 外部状态（`open|closed|cancelled|other`）：插件/内核按 manifest.status_map 映射。
+    pub state: Option<String>,
     /// 优先级（源侧字符串，如 `3`；不映射成内核枚举）。
     pub priority: Option<String>,
     /// 截止时间（RFC3339；源侧只有日期时不猜时间）。
@@ -61,6 +63,54 @@ impl CanonicalItem {
         }
     }
 
+    /// 从插件 stdout 的 item JSON 还原（形状见 `qs.item.v1`；`version` 可缺省）。
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let external_id = value
+            .get("external_id")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| "schema:external_id".to_owned())?;
+        let title = value
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| "schema:title".to_owned())?;
+        let mut item = Self::new(
+            external_id,
+            value.get("kind").and_then(Value::as_str).unwrap_or("task"),
+            title,
+        );
+        item.summary = optional_text(value, "summary");
+        item.url = optional_text(value, "url");
+        item.status = optional_text(value, "status");
+        item.state = optional_text(value, "state");
+        item.priority = optional_text(value, "priority");
+        item.due_at = optional_text(value, "due_at");
+        item.actor = optional_text(value, "actor");
+        item.source_updated_at = optional_text(value, "source_updated_at");
+        item.group_hint = optional_text(value, "group_hint");
+        if let Some(tags) = value.get("tags").and_then(Value::as_array) {
+            item.tags = tags
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(received_at) = optional_text(value, "received_at") {
+            item.received_at = received_at;
+        }
+        if let Some(ext) = value.get("ext") {
+            if !ext.is_object() {
+                return Err("schema:ext".to_owned());
+            }
+            item.ext = ext.clone();
+        }
+        if let Some(raw) = value.get("raw") {
+            item.raw = raw.clone();
+        }
+        Ok(item)
+    }
+
     /// 序列化为 `qs.item.v1` JSON（POST /v1/ingest 的 items 元素）。
     pub fn to_json(&self) -> Value {
         json!({
@@ -71,6 +121,7 @@ impl CanonicalItem {
             "summary": self.summary,
             "url": self.url,
             "status": self.status,
+            "state": self.state,
             "priority": self.priority,
             "due_at": self.due_at,
             "actor": self.actor,
@@ -140,4 +191,8 @@ impl PollBatch {
             "note": self.note,
         })
     }
+}
+
+fn optional_text(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_owned)
 }

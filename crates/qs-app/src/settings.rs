@@ -802,6 +802,8 @@ mod tests {
             url: None,
             description: None,
             sort: None,
+            completed_at: None,
+            done_source: None,
             ext: serde_json::json!({}),
         };
         assert!(FloatScope::All.accepts(&task));

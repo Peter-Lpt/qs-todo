@@ -82,9 +82,11 @@ fn poll_interval_hot_reloads_from_settings() {
     migrate_local(&local).expect("migrate local");
 
     // 注册可拉取源（真 adapter + mock base_url）。
-    let schema = qs_integrations::adapter_for("gitlab")
-        .expect("gitlab adapter")
-        .config_schema();
+    let schema = qs_integrations::builtin_catalog()
+        .get("gitlab")
+        .expect("gitlab plugin")
+        .schema()
+        .clone();
     store_sources::create(
         &local,
         &json!({

@@ -6,9 +6,9 @@
 use crate::{Db, Result};
 
 /// qs.db（领域库）当前 schema 版本。
-pub const QS_SCHEMA_VERSION: i64 = 7;
+pub const QS_SCHEMA_VERSION: i64 = 8;
 /// local.db（设备库）当前 schema 版本。
-pub const LOCAL_SCHEMA_VERSION: i64 = 4;
+pub const LOCAL_SCHEMA_VERSION: i64 = 5;
 
 const QS_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/qs/0001_init.sql")),
@@ -24,6 +24,7 @@ const QS_MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/qs/0006_task_description.sql"),
     ),
     (7, include_str!("../migrations/qs/0007_task_bundle.sql")),
+    (8, include_str!("../migrations/qs/0008_source_state.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/local/0001_init.sql")),
@@ -38,6 +39,10 @@ const LOCAL_MIGRATIONS: &[(i64, &str)] = &[
     (
         4,
         include_str!("../migrations/local/0004_serve_settings_common.sql"),
+    ),
+    (
+        5,
+        include_str!("../migrations/local/0005_source_plugin.sql"),
     ),
 ];
 
@@ -167,7 +172,7 @@ mod tests {
     #[test]
     fn migrates_tasks_to_latest_with_new_columns() {
         let db = Db::open_in_memory().expect("open");
-        assert_eq!(migrate_qs(&db).expect("migrate"), 7);
+        assert_eq!(migrate_qs(&db).expect("migrate"), QS_SCHEMA_VERSION);
         let columns = column_names(&db, "tasks");
         for expected in [
             "url",

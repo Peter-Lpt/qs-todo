@@ -269,6 +269,60 @@ fn executing_flag_comes_from_running_execution() {
 }
 
 #[test]
+fn summary_stats_groups_by_local_day_with_tz_offset() {
+    let db = db();
+    let mutations = Mutations::new(&db, "dev-a");
+    let task = create_task(
+        &db,
+        "dev-a",
+        "01930f00-0000-7000-8000-0000000000c1",
+        json!({ "op": "task.create", "title": "时区任务" }),
+    );
+    mutations
+        .apply(
+            "01930f00-0000-7000-8000-0000000000c2",
+            &[json!({ "op": "task.complete", "id": task })],
+            false,
+        )
+        .expect("complete");
+    // 完成事件挪到 UTC 昨天 20:30；东八区（+480）对应本地今天 04:30。
+    let yesterday = qs_core::now().date() - time::Duration::days(1);
+    let at = format!("{yesterday}T20:30:00.000Z");
+    db.conn()
+        .execute(
+            "UPDATE changes SET at = ?1 WHERE op = 'task.complete'",
+            [&at],
+        )
+        .expect("backdate change");
+
+    let utc = query(&db, "summary-stats", &[("days", "7")]).expect("utc summary");
+    let utc_day = utc
+        .items
+        .iter()
+        .find(|row| row["date"] == json!(yesterday.to_string()))
+        .expect("utc day");
+    assert_eq!(utc_day["done"], json!(1));
+
+    let local = query(
+        &db,
+        "summary-stats",
+        &[("days", "7"), ("tz_offset_minutes", "480")],
+    )
+    .expect("local summary");
+    let local_day = local
+        .items
+        .iter()
+        .find(|row| row["date"] == json!(qs_core::now().date().to_string()))
+        .expect("local day");
+    assert_eq!(local_day["done"], json!(1));
+
+    assert_eq!(
+        core_code(&query(&db, "summary-stats", &[("tz_offset_minutes", "2000")]).unwrap_err()),
+        ErrorCode::InvalidArgument
+    );
+}
+
+#[test]
 fn summary_stats_aggregates_by_day_and_fills_window() {
     let db = db();
     let mutations = Mutations::new(&db, "dev-a");

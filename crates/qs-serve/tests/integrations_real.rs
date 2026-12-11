@@ -274,15 +274,21 @@ fn assert_integration_templates(text: &str) {
         .collect();
     assert_eq!(
         kinds,
-        vec!["gitlab", "pif", "wps", "zentao", "zentao_bugs"],
-        "按 kind 字典序"
+        vec![
+            "gitlab.issues",
+            "github.issues",
+            "zentao.tasks",
+            "zentao.mybugs",
+            "aws.pif",
+            "wps.sheet"
+        ],
+        "插件 id 顺序（ADR-0021）"
     );
     let push_only: Vec<bool> = items
         .iter()
         .map(|item| item["push_only"].as_bool().expect("push_only"))
         .collect();
-    // 5 个内置模板全部可 pull（pif/wps 改为本机 CLI 桥接，不再是 push-only）。
-    assert_eq!(push_only, vec![false, false, false, false, false]);
+    assert_eq!(push_only, vec![false, false, false, false, false, false]);
     for item in items {
         for field in ["name", "description"] {
             let value = item[field].as_str().expect(field);
@@ -291,13 +297,15 @@ fn assert_integration_templates(text: &str) {
         assert_eq!(
             item["schema"]["type"],
             json!("object"),
-            "{} schema 必须来自 adapter",
+            "{} schema 必须来自插件",
             item["kind"]
         );
         assert!(item["defaults"].is_object());
+        assert!(item["machine_fields"].is_array());
+        assert!(item["builtin"].as_bool().unwrap_or(false));
     }
-    let zentao = &items[3];
-    assert_eq!(zentao["name"], json!("禅道"));
+    let zentao = &items[2];
+    assert_eq!(zentao["name"], json!("禅道任务"));
     assert_eq!(
         zentao["schema"]["properties"]["token"]["x-secret"],
         json!(true)
@@ -306,10 +314,8 @@ fn assert_integration_templates(text: &str) {
         zentao["schema"]["properties"]["execution_id"]["type"],
         json!("integer")
     );
-    assert_eq!(
-        zentao["defaults"],
-        json!({ "limit": 100, "timeout_ms": 10000 })
-    );
+    let mybugs = &items[3];
+    assert_eq!(mybugs["machine_fields"], json!(["account", "password"]));
     // 模板只有 schema 声明，不含任何凭据值。
     assert!(!text.contains("secret-token-123"));
 }

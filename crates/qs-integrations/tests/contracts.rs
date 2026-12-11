@@ -1,51 +1,52 @@
-//! 集成文档契约测试：`integrations/<kind>/schema.json` 必须与 adapter 代码同源。
+//! 契约守卫：`integrations/<plugin-id>/schema.json` 与代码内 manifest 必须同源。
 //!
-//! 配置页拿 schema.json 渲染，后端拿 `config_schema()` 校验；两处漂移会出现
-//! 「页面能填、保存被拒」或「字段没渲染但 required 卡住」。这里用断言钉死。
+//! 内置 adapter 通过 `include_str!` 读同一个文件，这里再做一次文件系统级断言，
+//! 防止有人只改代码或只改文件造成配置页与校验漂移。
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 
-use serde_json::Value;
-
-use qs_integrations::{adapter_for, kinds, schema};
+use qs_integrations::{builtin_adapters, kinds};
 
 fn integrations_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("integrations")
 }
 
 #[test]
-fn every_builtin_kind_has_matching_schema_file() {
-    for kind in kinds() {
-        let path = integrations_dir().join(kind).join("schema.json");
-        let text =
-            fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let from_file: Value = serde_json::from_str(&text)
-            .unwrap_or_else(|error| panic!("{} 不是合法 JSON: {error}", path.display()));
-        schema::validate_schema(&from_file)
-            .unwrap_or_else(|error| panic!("{} schema 不合法: {error}", path.display()));
-        let adapter = adapter_for(kind).expect("registered adapter");
-        assert_eq!(
-            from_file,
-            adapter.config_schema(),
-            "integrations/{kind}/schema.json 与 adapter::config_schema() 不一致（配置页与校验必须同源）"
-        );
-    }
-}
-
-#[test]
-fn integrations_dir_has_no_stray_kinds() {
-    let expected = kinds();
-    let entries = fs::read_dir(integrations_dir()).expect("read integrations dir");
-    for entry in entries {
-        let entry = entry.expect("dir entry");
-        if !entry.file_type().expect("file type").is_dir() {
-            continue;
+fn every_builtin_plugin_has_schema_file() {
+    let dir = integrations_dir();
+    let expected: BTreeSet<&str> = kinds().into_iter().collect();
+    let mut actual = BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).expect("integrations dir") {
+        let entry = entry.expect("entry");
+        if entry.path().is_dir()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            actual.insert(name.to_owned());
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        assert!(
-            expected.contains(&name.as_str()),
-            "integrations/{name} 没有对应的内置 adapter（新增集成要同时改 adapter 注册表）"
+    }
+    let actual: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    assert_eq!(
+        actual, expected,
+        "integrations/ 目录必须与内置插件 id 一一对应"
+    );
+}
+
+#[test]
+fn schema_files_match_manifests() {
+    for adapter in builtin_adapters() {
+        let manifest = adapter.manifest();
+        let path = integrations_dir().join(&manifest.id).join("schema.json");
+        let from_file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("schema file"))
+                .expect("valid json");
+        assert_eq!(
+            from_file, manifest.config_schema,
+            "{} 的 schema.json 与 manifest.config_schema 不一致",
+            manifest.id
         );
     }
 }

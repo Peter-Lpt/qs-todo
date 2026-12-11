@@ -85,6 +85,22 @@ pub trait Transport: Send + Sync {
         request: &HttpRequest<'_>,
         timeout: Duration,
     ) -> Result<HttpResponse, TransportError>;
+
+    /// 发 POST（表单/JSON 由调用方在 headers 里声明 Content-Type）。
+    ///
+    /// 默认实现返回错误：只需要 GET 的 mock 传输层不必实现它。
+    fn post(
+        &self,
+        request: &HttpRequest<'_>,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = (request, body, timeout);
+        Err(TransportError::new(
+            TransportErrorKind::Other,
+            "this transport does not support POST",
+        ))
+    }
 }
 
 /// HTTP 客户端策略（非敏感，可随配置变化）。
@@ -126,51 +142,33 @@ impl ReqwestTransport {
     }
 }
 
-impl Transport for ReqwestTransport {
-    fn get(
-        &self,
-        request: &HttpRequest<'_>,
+impl ReqwestTransport {
+    fn send(
+        builder: reqwest::blocking::RequestBuilder,
         timeout: Duration,
     ) -> Result<HttpResponse, TransportError> {
-        let mut headers = reqwest::header::HeaderMap::new();
-        for (name, value) in request.headers {
-            let header_name =
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
-                    TransportError::new(
-                        TransportErrorKind::Other,
-                        format!("invalid header name: {err}"),
-                    )
-                })?;
-            let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
-                // 不把 value 放进错误：它可能是 token（ADR-0012 N2）。
-                TransportError::new(
-                    TransportErrorKind::Other,
-                    format!("invalid header value for {header_name}"),
-                )
-            })?;
-            headers.insert(header_name, header_value);
-        }
-        let response = self
-            .client
-            .get(request.url)
-            .headers(headers)
-            .timeout(timeout)
-            .send()
-            .map_err(|err| {
-                let kind = if err.is_timeout() {
-                    TransportErrorKind::Timeout
-                } else if err.is_connect() {
-                    TransportErrorKind::Connect
-                } else {
-                    TransportErrorKind::Other
-                };
-                TransportError::new(kind, err.to_string())
-            })?;
+        let response = builder.timeout(timeout).send().map_err(|err| {
+            let kind = if err.is_timeout() {
+                TransportErrorKind::Timeout
+            } else if err.is_connect() {
+                TransportErrorKind::Connect
+            } else {
+                TransportErrorKind::Other
+            };
+            TransportError::new(kind, err.to_string())
+        })?;
         let status = response.status().as_u16();
         let mut response_headers = BTreeMap::new();
         for (name, value) in response.headers() {
             if let Ok(text) = value.to_str() {
-                response_headers.insert(name.as_str().to_ascii_lowercase(), text.to_owned());
+                // 同名头可能重复（Set-Cookie 常见）：用换行保留全部，调用方自行拆分。
+                response_headers
+                    .entry(name.as_str().to_ascii_lowercase())
+                    .and_modify(|existing: &mut String| {
+                        existing.push('\n');
+                        existing.push_str(text);
+                    })
+                    .or_insert_with(|| text.to_owned());
             }
         }
         let body = response.text().map_err(|err| {
@@ -182,6 +180,55 @@ impl Transport for ReqwestTransport {
             body,
         })
     }
+}
+
+impl Transport for ReqwestTransport {
+    fn get(
+        &self,
+        request: &HttpRequest<'_>,
+        timeout: Duration,
+    ) -> Result<HttpResponse, TransportError> {
+        let headers = header_map(request.headers)?;
+        Self::send(self.client.get(request.url).headers(headers), timeout)
+    }
+
+    fn post(
+        &self,
+        request: &HttpRequest<'_>,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<HttpResponse, TransportError> {
+        let headers = header_map(request.headers)?;
+        Self::send(
+            self.client
+                .post(request.url)
+                .headers(headers)
+                .body(body.to_owned()),
+            timeout,
+        )
+    }
+}
+
+fn header_map(headers: &[(&str, &str)]) -> Result<reqwest::header::HeaderMap, TransportError> {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let header_name =
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                TransportError::new(
+                    TransportErrorKind::Other,
+                    format!("invalid header name: {err}"),
+                )
+            })?;
+        let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+            // 不把 value 放进错误：它可能是 token（ADR-0012 N2）。
+            TransportError::new(
+                TransportErrorKind::Other,
+                format!("invalid header value for {header_name}"),
+            )
+        })?;
+        map.insert(header_name, header_value);
+    }
+    Ok(map)
 }
 
 /// 拼接 `base + path`（去掉 base 尾部 `/`）。

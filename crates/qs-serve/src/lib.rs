@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 pub mod api;
+pub mod integrations;
 pub mod poller;
 pub mod project_config;
 pub mod scheduler;

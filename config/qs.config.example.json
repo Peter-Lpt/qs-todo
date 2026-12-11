@@ -1,6 +1,6 @@
 {
-  "version": "qs.config.v1",
-  "_readme": "复制本文件为 qs.config.json（已在 .gitignore）；写入真实凭据后不要再提交。",
+  "version": "qs.config.v2",
+  "_readme": "复制为 qs.config.json（已在 .gitignore）。团队可提交本文件共享：只放项目级配置；每台机器自己的脚本/命令路径（x-locator）与凭据（x-secret）由 serve 存进 <data_dir>/machine.json 与 <data_dir>/creds/（GUI 设置页填，或 PATCH /v1/machine/{id}），不会回写进本文件。",
   "server": {
     "addr": "127.0.0.1:8787",
     "token": "",
@@ -9,25 +9,41 @@
   },
   "integrations": {
     "common": {
-      "_note": "所有源共享的取值；源自己的 config 里同名键优先，留空则用下面这些。",
-      "timeout_ms": 10000,
-      "python": "python3",
-      "pif_script": "",
-      "zentao_bugs_script": "",
-      "wps_cli": "wps365",
-      "wps_resolve_script": ""
+      "_note": "所有源共享的默认值（x-common）；源实例 config 同名键优先，机器层 locator 永远最优先。",
+      "timeout_ms": 10000
     },
     "sources": [
       {
-        "id": "zentao:open-aws",
-        "kind": "zentao",
-        "name": "禅道",
+        "id": "gitlab:team",
+        "plugin_id": "gitlab.issues",
+        "name": "GitLab 我的 Issue",
         "enabled": false,
         "config": {
-          "base_url": "http://zentao.example.com"
-        },
-        "credential": {
-          "token": ""
+          "base_url": "https://gitlab.example.com",
+          "project_id": "group/project"
+        }
+      },
+      {
+        "id": "github:team",
+        "plugin_id": "github.issues",
+        "name": "GitHub 我的 Issue",
+        "enabled": false,
+        "config": {
+          "base_url": "https://api.github.com",
+          "owner": "your-org",
+          "repo": "your-repo"
+        }
+      },
+      {
+        "id": "zentao:mybugs",
+        "plugin_id": "zentao.mybugs",
+        "name": "禅道我的 Bug",
+        "enabled": false,
+        "config": {
+          "base_url": "https://zentao.example.com",
+          "type": "assignedTo",
+          "reconcile_mode": "complete",
+          "reconcile_guard": "user_modified"
         }
       }
     ]

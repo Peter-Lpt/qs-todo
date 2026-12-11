@@ -16,6 +16,7 @@ use qs_serve::poller;
 use qs_store::Db;
 use qs_store::ingest::read_cursor;
 use qs_store::migrate::{migrate_local, migrate_qs};
+use qs_store::mutation::Mutations;
 use qs_store::sources as store_sources;
 
 /// 一页两条 issue（id 101/102），带 `x-next-page: 2`。
@@ -110,9 +111,22 @@ impl Fixture {
     }
 
     fn add_source(&self, id: &str, kind: &str, config: Value, credentials: Option<Value>) {
-        let schema = qs_integrations::adapter_for(kind)
-            .map(|adapter| adapter.config_schema())
+        let schema = qs_integrations::builtin_catalog()
+            .get(kind)
+            .map(|plugin| plugin.schema().clone())
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        // 模拟服务端建源：locator/secret 拆到机器层，项目层只留普通配置。
+        let (config, machine, split_credential) =
+            qs_serve::integrations::split_config(Some(&schema), &config, credentials.as_ref(), id);
+        if let Some(machine) = machine.as_object().filter(|values| !values.is_empty()) {
+            qs_serve::integrations::update_machine_values(
+                &self.data_dir,
+                id,
+                &Value::Object(machine.clone()),
+            )
+            .expect("machine values");
+        }
+        let credentials = split_credential.or(credentials);
         let mut body = json!({
             "id": id,
             "kind": kind,
@@ -347,4 +361,130 @@ fn poll_enabled_once_skips_sources_without_cursor() {
     assert_eq!(scanned.len(), 1, "{scanned:?}");
     assert_eq!(scanned[0].0, "gitlab:demo");
     assert!(scanned[0].1.is_ok(), "{scanned:?}");
+}
+
+/// 单条已关闭 issue：对账必须写领域库、幂等、且用户手改过的任务不被覆盖。
+const GITLAB_CLOSED: &str = r#"[
+  {"id": 501, "iid": 7, "title": "Fix crash", "description": null,
+   "state": "closed", "web_url": "https://gitlab.example.com/g/p/-/issues/7",
+   "updated_at": "2026-12-04T10:00:00.000Z", "project_id": 3,
+   "author": {"username": "alice"}, "labels": [], "assignees": [], "due_date": null}
+]"#;
+
+fn closed_mock() -> MockServer {
+    MockServer::start(|request| {
+        if request.path == "/api/v4/user" {
+            return MockResponse::json(200, r#"{"id":7,"username":"alice","name":"Alice"}"#);
+        }
+        if request.path.starts_with("/api/v4/projects/") && request.path.ends_with("/issues") {
+            return MockResponse::json(200, GITLAB_CLOSED);
+        }
+        MockResponse::json(404, r#"{"message":"not found"}"#)
+    })
+}
+
+fn seed_linked_task(fixture: &Fixture, task_id: &str, external_id: &str) {
+    let db = Db::open(&fixture.qs_path).expect("open qs");
+    let ops = vec![json!({
+        "op": "task.create",
+        "id": task_id,
+        "title": "外部已解决的 bug",
+        "source_id": "gitlab:demo",
+        "external_id": external_id,
+    })];
+    Mutations::new(&db, "test")
+        .apply("m-link", &ops, false)
+        .expect("create linked task");
+}
+
+fn task_status(fixture: &Fixture, task_id: &str) -> (String, Option<String>) {
+    let db = Db::open(&fixture.qs_path).expect("open qs");
+    db.conn()
+        .query_row(
+            "SELECT status, done_source FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read task")
+}
+
+#[test]
+fn poll_reconciles_closed_item_once_and_keeps_status_ok() {
+    let server = closed_mock();
+    let fixture = Fixture::new("poll-reconcile");
+    let mut config = gitlab_config(&server, "g/p");
+    config["reconcile_mode"] = json!("complete");
+    fixture.add_source(
+        "gitlab:demo",
+        "gitlab",
+        config,
+        Some(json!({ "token": "good-token" })),
+    );
+    seed_linked_task(&fixture, "t1", "501");
+
+    let first = poller::poll_source(&fixture.shared, "gitlab:demo").expect("first poll");
+    assert_eq!(
+        first["reconciled"][0]["outcome"],
+        json!("applied"),
+        "{first}"
+    );
+    assert_eq!(
+        first["reconcile_errors"],
+        json!([]),
+        "对账不能因库/权限错误静默失败: {first}"
+    );
+    assert_eq!(
+        task_status(&fixture, "t1"),
+        ("done".to_owned(), Some("sync".to_owned())),
+        "外部关闭应写回完成（done_source=sync）"
+    );
+    assert_eq!(
+        fixture.source("gitlab:demo")["status"]["state"],
+        json!("ok")
+    );
+
+    let second = poller::poll_source(&fixture.shared, "gitlab:demo").expect("second poll");
+    assert_eq!(
+        second["reconciled"][0]["outcome"],
+        json!("already_done"),
+        "重复拉取必须幂等: {second}"
+    );
+}
+
+#[test]
+fn poll_reconcile_skips_task_modified_after_link() {
+    let server = closed_mock();
+    let fixture = Fixture::new("poll-reconcile-guard");
+    let mut config = gitlab_config(&server, "g/p");
+    config["reconcile_mode"] = json!("complete");
+    fixture.add_source(
+        "gitlab:demo",
+        "gitlab",
+        config,
+        Some(json!({ "token": "good-token" })),
+    );
+    seed_linked_task(&fixture, "t2", "501");
+    // 用户在本地改过标题：should guard 生效（默认 user_modified）。
+    {
+        let db = Db::open(&fixture.qs_path).expect("open qs");
+        Mutations::new(&db, "test")
+            .apply(
+                "m-edit",
+                &[json!({"op": "task.update", "id": "t2", "title": "我改过的标题"})],
+                false,
+            )
+            .expect("edit task");
+    }
+
+    let polled = poller::poll_source(&fixture.shared, "gitlab:demo").expect("poll");
+    assert_eq!(
+        polled["reconciled"][0]["outcome"],
+        json!("skipped_user"),
+        "{polled}"
+    );
+    assert_eq!(
+        task_status(&fixture, "t2").0,
+        "todo",
+        "用户手改过 → 默认不被外部完成覆盖"
+    );
 }

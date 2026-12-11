@@ -59,6 +59,14 @@ async fn main() -> anyhow::Result<()> {
         project_config::apply(&local, &dir, config).context("apply project config")?;
     }
     ensure_source(&local, "script:cron", "push", "cron/push adapter").context("seed source")?;
+
+    // 旧库升级（ADR-0023）：v1 的 5 个 kind 改写成插件实例，凭据/路径迁到机器层。
+    let integration_catalog = qs_serve::integrations::catalog(&dir);
+    match qs_serve::integrations::upgrade_legacy_sources(&local, &dir, &integration_catalog) {
+        Ok(0) => {}
+        Ok(count) => eprintln!("qs-serve: 已升级 {count} 个旧集成到插件模型"),
+        Err(error) => eprintln!("qs-serve: 旧集成升级失败（继续启动）：{error}"),
+    }
     // 兼容旧用法：环境变量只在「设置还没落库过」时作为初值，之后以 GUI/API 的值为准，
     // 避免重启时把用户在界面里关掉的自动拉取又打开。
     if let Some(seconds) = env_poll_interval()
@@ -72,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
         token: token.clone(),
         data_dir: Some(dir.display().to_string()),
         poll_interval_seconds: None,
+        extra: serde_json::json!({}),
     };
     let config_path = loaded.as_ref().map(|loaded| loaded.path.clone());
     // ② 设备库 → 项目配置：首次启动会补齐成完整快照（含凭据，文件 0600）。

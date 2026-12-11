@@ -223,7 +223,12 @@ fn replay(qs: &Db, mutation_id: &str) -> Result<Option<IngestOutcome>> {
     }))
 }
 
-/// 校验并 upsert 一条 canonical item。
+/// 校验并 upsert 一条 canonical item（ADR-0025：双状态轴 + 内容指纹）。
+///
+/// - `items.status`（本地收件箱态）只由 triage/已读写，这里不碰；
+/// - 外部状态拆成 `external_status`（原样）与 `external_state`（封闭枚举）；
+/// - `content_hash` 相同的重复拉取直接 skip，不产 changes；
+/// - 时间落后但状态变了的旧快照只更新状态字段，不覆盖正文（对账依赖状态）。
 fn upsert_item(
     tx: &rusqlite::Transaction<'_>,
     source: &str,
@@ -262,13 +267,31 @@ fn upsert_item(
         .ok()
         .flatten();
 
-    let existing: Option<(String, i64, Option<String>)> = tx
-        .query_row(
-            "SELECT id, rev, source_updated_at FROM items WHERE source_id = ?1 AND external_id = ?2",
-            params![source, external_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+    let mut stmt = tx.prepare(
+        "SELECT id, rev, source_updated_at, external_status, external_state, content_hash
+         FROM items WHERE source_id = ?1 AND external_id = ?2",
+    )?;
+    #[allow(clippy::type_complexity)]
+    let existing: Option<(
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = stmt
+        .query_row(params![source, external_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
         .ok();
+    drop(stmt);
 
     let title = raw["title"].as_str().unwrap_or_default().to_owned();
     let kind = raw["kind"].as_str().unwrap_or_default().to_owned();
@@ -277,10 +300,14 @@ fn upsert_item(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let url = raw.get("url").and_then(Value::as_str).map(str::to_owned);
-    let status = raw
-        .get("status")
+    // 源侧原始状态：原样保存，不解释。
+    let external_status = raw.get("status").and_then(Value::as_str).map(str::to_owned);
+    // canonical 外部状态：合法值直接用，缺省/非法归 other（不猜）。
+    let external_state = raw
+        .get("state")
         .and_then(Value::as_str)
-        .unwrap_or("open")
+        .filter(|state| qs_core::status::valid_external_state(state))
+        .unwrap_or("other")
         .to_owned();
     let priority = raw
         .get("priority")
@@ -302,8 +329,6 @@ fn upsert_item(
         .get("group_hint")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    // 扩展位（ADR-0008）：来源元数据原样落库（如禅道 openedDate），供 inbox/任务行展示；
-    // 契约里 ext 始终是对象，缺省/非对象按 `{}`，不因脏数据丢整条 item。
     let ext = raw
         .get("ext")
         .filter(|value| value.is_object())
@@ -311,11 +336,27 @@ fn upsert_item(
         .unwrap_or_else(|| json!({}))
         .to_string();
     let raw_json = raw.to_string();
+    let content_hash = qs_core::stable_hash(
+        &json!({
+            "kind": kind,
+            "title": title,
+            "summary": summary,
+            "url": url,
+            "priority": priority,
+            "due_at": due_at,
+            "actor": actor,
+            "tags": tags,
+            "group_hint": group_hint,
+            "external_status": external_status,
+            "external_state": external_state,
+        })
+        .to_string(),
+    );
 
     let fields = json!({
         "kind": {"was": null, "now": kind},
         "title": {"was": null, "now": title},
-        "status": {"was": null, "now": status},
+        "status": {"was": null, "now": "new"},
         "received_at": {"was": null, "now": received_at},
     });
 
@@ -325,8 +366,10 @@ fn upsert_item(
             tx.execute(
                 "INSERT INTO items (id, rev, source_id, external_id, kind, title, summary, url, raw, status,
                                     unread, priority, due_at, actor, tags, source_updated_at, group_hint,
-                                    ext, received_at, created_at, updated_at)
-                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+                                    ext, received_at, external_status, external_state, external_updated_at,
+                                    content_hash, created_at, updated_at)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'new', 1, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
                 params![
                     id,
                     source,
@@ -336,7 +379,6 @@ fn upsert_item(
                     summary,
                     url,
                     raw_json,
-                    status,
                     priority,
                     due_at,
                     actor,
@@ -345,27 +387,60 @@ fn upsert_item(
                     group_hint,
                     ext,
                     received_at,
+                    external_status,
+                    external_state,
+                    source_updated_at,
+                    content_hash,
                     now
                 ],
             )?;
             Ok(ItemOutcome::Created { id, fields })
         }
-        Some((id, rev, stored_updated_at)) => {
-            match (source_updated_at.as_deref(), stored_updated_at.as_deref()) {
-                (Some(incoming), Some(stored)) if incoming < stored => {
-                    return Ok(ItemOutcome::Dropped("stale".to_owned()));
+        Some((id, rev, stored_updated_at, stored_status, stored_state, stored_hash)) => {
+            if stored_hash.as_deref() == Some(content_hash.as_str()) {
+                // 内容没变：只有外部状态变了才写（reconcile 依赖它），否则真 skip。
+                if stored_state.as_deref() != Some(external_state.as_str())
+                    || stored_status.as_deref() != external_status.as_deref()
+                {
+                    tx.execute(
+                        "UPDATE items SET rev = ?1, external_status = ?2, external_state = ?3,
+                                external_updated_at = ?4, content_hash = ?5, updated_at = ?6
+                         WHERE id = ?7",
+                        params![
+                            rev + 1,
+                            external_status,
+                            external_state,
+                            source_updated_at,
+                            content_hash,
+                            now,
+                            id
+                        ],
+                    )?;
+                    return Ok(ItemOutcome::Updated {
+                        id,
+                        fields: json!({
+                            "external_status": {"was": stored_status, "now": external_status},
+                            "external_state": {"was": stored_state, "now": external_state},
+                        }),
+                    });
                 }
-                (Some(incoming), Some(stored)) if incoming == stored => {
-                    return Ok(ItemOutcome::Skipped);
-                }
-                _ => {}
+                return Ok(ItemOutcome::Skipped);
+            }
+            let stale = matches!(
+                (source_updated_at.as_deref(), stored_updated_at.as_deref()),
+                (Some(incoming), Some(stored)) if incoming < stored
+            );
+            if stale {
+                // 旧快照丢进 dropped（/v1 契约）：正文与状态都不回退，等下一次新快照。
+                return Ok(ItemOutcome::Dropped("stale".to_owned()));
             }
             tx.execute(
                 "UPDATE items SET rev = ?1, kind = ?2, title = ?3, summary = ?4, url = ?5, raw = ?6,
-                        status = ?7, priority = ?8, due_at = ?9, actor = ?10, tags = ?11,
-                        source_updated_at = ?12, group_hint = ?13, ext = ?14, received_at = ?15,
-                        updated_at = ?16
-                 WHERE id = ?17",
+                        priority = ?7, due_at = ?8, actor = ?9, tags = ?10,
+                        source_updated_at = ?11, group_hint = ?12, ext = ?13, received_at = ?14,
+                        external_status = ?15, external_state = ?16, external_updated_at = ?17,
+                        content_hash = ?18, updated_at = ?19
+                 WHERE id = ?20",
                 params![
                     rev + 1,
                     kind,
@@ -373,7 +448,6 @@ fn upsert_item(
                     summary,
                     url,
                     raw_json,
-                    status,
                     priority,
                     due_at,
                     actor,
@@ -382,6 +456,10 @@ fn upsert_item(
                     group_hint,
                     ext,
                     received_at,
+                    external_status,
+                    external_state,
+                    source_updated_at,
+                    content_hash,
                     now,
                     id
                 ],

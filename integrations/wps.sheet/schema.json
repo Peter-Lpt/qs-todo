@@ -1,0 +1,88 @@
+{
+  "type": "object",
+  "properties": {
+    "link": {
+      "type": "string",
+      "title": "金山文档链接",
+      "description": "kdocs 分享链接或工作空间路径"
+    },
+    "sheet": {
+      "type": "string",
+      "title": "工作表",
+      "description": "留空使用第一个工作表"
+    },
+    "title_column": {
+      "type": "string",
+      "default": "标题",
+      "title": "标题列",
+      "description": "作为待办标题的列名"
+    },
+    "due_column": {
+      "type": "string",
+      "default": "截止时间",
+      "title": "截止列",
+      "description": "作为截止时间的列名"
+    },
+    "status_column": {
+      "type": "string",
+      "default": "状态",
+      "title": "状态列",
+      "description": "作为源侧状态的列名；status_map 用它映射 open/closed"
+    },
+    "limit": {
+      "type": "integer",
+      "default": 100,
+      "title": "最多条数",
+      "description": "单次拉取上限"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "default": 25000,
+      "title": "超时（毫秒）",
+      "description": "单次命令超时，夹到 [100, 30000]",
+      "x-common": true
+    },
+    "python": {
+      "type": "string",
+      "x-locator": true,
+      "default": "python3",
+      "title": "Python 解释器",
+      "description": "本机 Python 3 路径（机器配置，不进项目文件）"
+    },
+    "wps_cli": {
+      "type": "string",
+      "x-locator": true,
+      "title": "WPS CLI",
+      "description": "kdocs / wps CLI 的绝对路径（机器配置）"
+    },
+    "wps_resolve_script": {
+      "type": "string",
+      "x-locator": true,
+      "title": "链接解析脚本",
+      "description": "把分享链接解析成 file_id 的脚本绝对路径（机器配置）"
+    },
+    "reconcile_mode": {
+      "type": "string",
+      "description": "外部对象关闭后如何处理本地任务：suggest=只记录建议；complete=自动完成；ignore=忽略",
+      "enum": [
+        "suggest",
+        "complete",
+        "ignore"
+      ],
+      "default": "suggest"
+    },
+    "reconcile_guard": {
+      "type": "string",
+      "description": "写回守护：user_modified=上次同步后任务被手动改过就跳过；none=不守护",
+      "enum": [
+        "user_modified",
+        "none"
+      ],
+      "default": "user_modified"
+    }
+  },
+  "required": [
+    "link"
+  ],
+  "x-allow-unknown": true
+}

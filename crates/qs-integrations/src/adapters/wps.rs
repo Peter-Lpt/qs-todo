@@ -22,14 +22,15 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::{
-    bridge, cell_text, check_item, drop_item, external_path, external_path_property, http_timeout,
-    json_id, local_ts, opt_str, python_property, timeout_property,
+    bridge, cell_text, check_item, drop_item, external_path, http_timeout, json_id, local_ts,
+    opt_str,
 };
 use crate::adapter::Adapter;
 use crate::config::{Config, Credentials, clamp, integer_or, require_string, string_or};
 use crate::cursor::PageCursor;
 use crate::error::{AdapterError, TestOutcome};
 use crate::item::{CanonicalItem, DroppedItem, PollBatch};
+use crate::plugin::Manifest;
 use crate::schema;
 
 /// 默认条数（记录接口按页取，100 是文档示例值）。
@@ -37,7 +38,6 @@ const DEFAULT_LIMIT: i64 = 100;
 /// 单页上限（WPS 记录接口按页返回，保持 100）。
 const MAX_LIMIT: i64 = 100;
 /// 默认超时：链路有 3 次 CLI 调用。
-const DEFAULT_TIMEOUT_MS: i64 = 25_000;
 /// 联系人/多选等单元格对象的展示字段。
 const OBJECT_KEYS: [&str; 5] = ["nickName", "displayValue", "text", "name", "value"];
 
@@ -56,48 +56,12 @@ pub struct WpsAdapter;
 
 impl WpsAdapter {
     /// 配置 schema（与 `integrations/wps/schema.json` 必须一致）。
+    /// 配置 schema：唯一事实源是 `integrations/wps.sheet/schema.json`（编译期内嵌）。
     pub fn schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "cli": external_path_property("WPS CLI 可执行文件的路径", "QS_WPS_CLI"),
-                "python": python_property(),
-                "resolve_script": external_path_property(
-                    "链接解析脚本的路径（把分享链接换成 drive_id/file_id）",
-                    "QS_WPS_RESOLVE_SCRIPT"
-                ),
-                "link": {
-                    "type": "string",
-                    "description": "待办表格的 kdocs.cn 链接（/l/ 分享链接或带 fileId 的工作空间链接）"
-                },
-                "sheet": {
-                    "type": "string",
-                    "description": "可选：数据表名或 ID；不填取第一张多维表"
-                },
-                "title_column": {
-                    "type": "string",
-                    "description": "标题列名（该列为空的行会被丢弃）",
-                    "default": "标题"
-                },
-                "due_column": {
-                    "type": "string",
-                    "description": "截止时间列名（可留空；日期无时区的按 UTC 标注）",
-                    "default": "截止时间"
-                },
-                "status_column": {
-                    "type": "string",
-                    "description": "状态列名（可留空）",
-                    "default": "状态"
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "单次最多拉取行数，默认 100，上限 100（记录接口按页取）",
-                    "default": DEFAULT_LIMIT
-                },
-                "timeout_ms": timeout_property(DEFAULT_TIMEOUT_MS, "单次 CLI 调用超时")
-            },
-            "required": ["link"]
-        })
+        serde_json::from_str(include_str!(
+            "../../../../integrations/wps.sheet/schema.json"
+        ))
+        .expect("schema.json 必须合法")
     }
 
     /// 解析链接 + 选表（不读记录）。
@@ -105,9 +69,9 @@ impl WpsAdapter {
         schema::validate_config(&Self::schema(), config)?;
         let timeout = http_timeout(config)?;
         let python = string_or(config, "python", "python3");
-        let resolve_script = external_path(config, "resolve_script", "QS_WPS_RESOLVE_SCRIPT")?;
+        let resolve_script = external_path(config, "wps_resolve_script", "QS_WPS_RESOLVE_SCRIPT")?;
         let link = require_string(config, "link")?;
-        let cli = external_path(config, "cli", "QS_WPS_CLI")?;
+        let cli = external_path(config, "wps_cli", "QS_WPS_CLI")?;
 
         let resolved = bridge::run_json(
             &python,
@@ -183,7 +147,7 @@ impl WpsAdapter {
     ) -> Result<(SheetTarget, Vec<Value>), AdapterError> {
         let target = self.resolve_target(config)?;
         let timeout = http_timeout(config)?;
-        let cli = external_path(config, "cli", "QS_WPS_CLI")?;
+        let cli = external_path(config, "wps_cli", "QS_WPS_CLI")?;
         let body = bridge::run_json(
             &cli,
             &[
@@ -217,12 +181,20 @@ fn sheet_matches(sheet: &Value, wanted: &str) -> bool {
 }
 
 impl Adapter for WpsAdapter {
-    fn kind(&self) -> &'static str {
-        "wps"
-    }
-
-    fn config_schema(&self) -> Value {
-        Self::schema()
+    fn manifest(&self) -> Manifest {
+        crate::plugin::Manifest::builtin("wps.sheet", "WPS 智能表格", "wps_sheet", Self::schema())
+            .with_description("本机 CLI 桥接：读金山文档智能表格（路径走机器层）")
+            .with_status_map(&[
+                ("已完成", "closed"),
+                ("已关闭", "closed"),
+                ("完成", "closed"),
+                ("进行中", "open"),
+                ("待办", "open"),
+                ("未开始", "open"),
+                ("已取消", "cancelled"),
+            ])
+            .with_locators(&["python", "wps_cli", "wps_resolve_script"])
+            .with_default_limit(100)
     }
 
     fn test_connection(&self, config: &Config, _credential: Option<&Credentials>) -> TestOutcome {

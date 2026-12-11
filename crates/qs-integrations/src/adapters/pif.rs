@@ -15,22 +15,21 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::{
-    bridge, cell_text, check_item, drop_item, external_path, external_path_property, http_timeout,
-    local_ts, opt_str, python_property, rows_of, timeout_property,
+    bridge, cell_text, check_item, drop_item, external_path, http_timeout, local_ts, opt_str,
+    rows_of,
 };
 use crate::adapter::Adapter;
 use crate::config::{Config, Credentials, clamp, integer_or, string_or};
 use crate::cursor::PageCursor;
 use crate::error::{AdapterError, TestOutcome};
 use crate::item::{CanonicalItem, DroppedItem, PollBatch};
+use crate::plugin::Manifest;
 use crate::schema;
 
 /// 默认最多拉 50 条（CLI 没有 `--limit`，在 adapter 侧截断）。
 const DEFAULT_LIMIT: i64 = 50;
 /// 单批上限：内核单批 ≤500（ADR-0011）。
 const MAX_LIMIT: i64 = 500;
-/// 默认超时：CLI 可能先跑一次静默重登。
-const DEFAULT_TIMEOUT_MS: i64 = 25_000;
 /// PIF 单元格对象的展示字段（中文标签 → 值可能被包成对象）。
 const OBJECT_KEYS: [&str; 4] = ["displayValue", "text", "name", "value"];
 
@@ -40,27 +39,10 @@ pub struct PifAdapter;
 
 impl PifAdapter {
     /// 配置 schema（与 `integrations/pif/schema.json` 必须一致）。
+    /// 配置 schema：唯一事实源是 `integrations/aws.pif/schema.json`（编译期内嵌）。
     pub fn schema() -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "python": python_property(),
-                "script": external_path_property("PIF 拉取脚本的路径（用 python3 执行）", "QS_PIF_SCRIPT"),
-                "state": {
-                    "type": "string",
-                    "description": "读取状态过滤：未读 / 全部",
-                    "enum": ["unread", "all"],
-                    "default": "all"
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "最多拉取条数，默认 50，上限 500（内核单批上限）",
-                    "default": DEFAULT_LIMIT
-                },
-                "timeout_ms": timeout_property(DEFAULT_TIMEOUT_MS, "单次命令超时")
-            },
-            "required": ["script"]
-        })
+        serde_json::from_str(include_str!("../../../../integrations/aws.pif/schema.json"))
+            .expect("schema.json 必须合法")
     }
 
     /// 调用脚本拿 PIF 条目（脚本本身没有条数参数，limit 在 poll 里截断）。
@@ -68,7 +50,7 @@ impl PifAdapter {
         schema::validate_config(&Self::schema(), config)?;
         let timeout = http_timeout(config)?;
         let python = string_or(config, "python", "python3");
-        let script = external_path(config, "script", "QS_PIF_SCRIPT")?;
+        let script = external_path(config, "aws_pif_script", "QS_PIF_SCRIPT")?;
         let state = string_or(config, "state", "all");
         let args = vec![
             script,
@@ -83,12 +65,23 @@ impl PifAdapter {
 }
 
 impl Adapter for PifAdapter {
-    fn kind(&self) -> &'static str {
-        "pif"
-    }
-
-    fn config_schema(&self) -> Value {
-        Self::schema()
+    fn manifest(&self) -> Manifest {
+        crate::plugin::Manifest::builtin("aws.pif", "AWS PIF", "aws_pif", Self::schema())
+            .with_description("本机 CLI 桥接：复用 aws-assistant 登录态（路径走机器层）")
+            .with_status_map(&[
+                ("待办", "open"),
+                ("办理中", "open"),
+                ("未读", "open"),
+                ("进行中", "open"),
+                ("已完成", "closed"),
+                ("已办结", "closed"),
+                ("已结束", "closed"),
+                ("已关闭", "closed"),
+                ("已取消", "cancelled"),
+                ("作废", "cancelled"),
+            ])
+            .with_locators(&["python", "aws_pif_script"])
+            .with_default_limit(50)
     }
 
     fn test_connection(&self, config: &Config, _credential: Option<&Credentials>) -> TestOutcome {

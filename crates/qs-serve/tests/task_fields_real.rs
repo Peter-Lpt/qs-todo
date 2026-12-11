@@ -31,7 +31,11 @@ fn router(tag: &str) -> axum::Router {
     let dir = temp_dir(tag);
     let db = Db::open(dir.join("qs.db")).expect("open qs.db");
     let version = migrate_qs(&db).expect("migrate qs.db");
-    assert_eq!(version, 7, "任务组 bundle_id 依赖 qs schema v7");
+    assert_eq!(
+        version,
+        qs_store::migrate::QS_SCHEMA_VERSION,
+        "升级后 qs.db 应为最新 schema"
+    );
     let local = Db::open(dir.join("local.db")).expect("open local.db");
     migrate_local(&local).expect("migrate local.db");
     api::router_with_db_at(None, db, local, Some(dir))
