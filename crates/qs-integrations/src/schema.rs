@@ -102,8 +102,13 @@ pub fn validate_config(schema: &Value, config: &Value) -> Result<(), AdapterErro
                 continue;
             }
             if !config.contains_key(field) {
+                let hint = properties
+                    .get(field)
+                    .filter(|prop| prop["x-common"].as_bool().unwrap_or(false))
+                    .map(|_| "（通用配置里也没配）")
+                    .unwrap_or("");
                 return Err(AdapterError::config(format!(
-                    "missing required config field: {field}"
+                    "missing required config field: {field}{hint}"
                 )));
             }
         }

@@ -22,3 +22,6 @@
 | [0015](0015-trigger-chain.md) | 触发链 v1：分诊/触发器/派发/hook/日志（qs.db v4） | I1–I3 |
 | [0016](0016-integrations-framework.md) | 集成适配层：独立 crate + transport 抽象 + cursor 自管 | I9 |
 | [0017](0017-task-detail-and-manual-order.md) | 任务详情编辑（description）与手动排序（sort / task.reorder） | I1 / I2 / I4 / I7 |
+| [0018](0018-trash-and-retention.md) | 回收站与保留期（软删 / 恢复 / 彻底删除） | I1 |
+| [0019](0019-task-bundle.md) | 任务组（bundle）：一层父子 + 折叠组行 + 复用执行绑定 | I1 / I2 / I4 |
+| [0020](0020-project-config.md) | 项目级配置：`config/qs.config.json` + 集成通用配置（`x-common`） | I9 |

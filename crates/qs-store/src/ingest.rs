@@ -302,6 +302,14 @@ fn upsert_item(
         .get("group_hint")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    // 扩展位（ADR-0008）：来源元数据原样落库（如禅道 openedDate），供 inbox/任务行展示；
+    // 契约里 ext 始终是对象，缺省/非对象按 `{}`，不因脏数据丢整条 item。
+    let ext = raw
+        .get("ext")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+        .to_string();
     let raw_json = raw.to_string();
 
     let fields = json!({
@@ -317,8 +325,8 @@ fn upsert_item(
             tx.execute(
                 "INSERT INTO items (id, rev, source_id, external_id, kind, title, summary, url, raw, status,
                                     unread, priority, due_at, actor, tags, source_updated_at, group_hint,
-                                    received_at, created_at, updated_at)
-                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)",
+                                    ext, received_at, created_at, updated_at)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
                 params![
                     id,
                     source,
@@ -335,6 +343,7 @@ fn upsert_item(
                     tags,
                     source_updated_at,
                     group_hint,
+                    ext,
                     received_at,
                     now
                 ],
@@ -354,8 +363,9 @@ fn upsert_item(
             tx.execute(
                 "UPDATE items SET rev = ?1, kind = ?2, title = ?3, summary = ?4, url = ?5, raw = ?6,
                         status = ?7, priority = ?8, due_at = ?9, actor = ?10, tags = ?11,
-                        source_updated_at = ?12, group_hint = ?13, received_at = ?14, updated_at = ?15
-                 WHERE id = ?16",
+                        source_updated_at = ?12, group_hint = ?13, ext = ?14, received_at = ?15,
+                        updated_at = ?16
+                 WHERE id = ?17",
                 params![
                     rev + 1,
                     kind,
@@ -370,6 +380,7 @@ fn upsert_item(
                     tags,
                     source_updated_at,
                     group_hint,
+                    ext,
                     received_at,
                     now,
                     id

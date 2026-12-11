@@ -66,8 +66,14 @@ cargo run -p qs-app              # 打开 GUI（未检测到 serve 时会拉起�
 | `QS_TOKEN` | API Bearer token；未设置时不鉴权（仅限本机开发） | 无 |
 | `QS_SERVER` | CLI / GUI 连接的服务地址 | `http://127.0.0.1:8787` |
 | `QS_POLL_INTERVAL_S` | 集成轮询间隔的**首次**初值；之后以界面设置为准 | 不轮询 |
+| `QS_CONFIG` | 项目配置文件路径（默认 `<cwd>/config/qs.config.json`，见 [ADR-0020](docs/adr/0020-project-config.md)） | 自动查找 |
 
 完整清单与说明见 [`.env.example`](.env.example)（程序不自动加载 `.env`，需自行 export）。
+
+常见配置集中在项目里的 [`config/qs.config.json`](config/qs.config.example.json)（真实文件已 gitignore：
+地址/令牌/数据目录、集成通用配置、每个源自己的配置与凭据）。复制
+`config/qs.config.example.json` 为 `config/qs.config.json` 即可；serve 启动时按它 upsert 本机库，
+界面里改完会回写这份文件。设计见 [ADR-0020](docs/adr/0020-project-config.md)。
 
 GUI 也支持无窗口离屏渲染（不弹窗，写一张 PNG），便于在 CI / 后台检查界面：
 

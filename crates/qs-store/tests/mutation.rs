@@ -706,3 +706,222 @@ fn task_reorder_validates_all_ids_and_rejects_duplicates() {
     assert_eq!(err.code, ErrorCode::NotFound);
     assert_eq!(task_sort(&db, &id), 7);
 }
+
+#[test]
+fn purge_only_works_from_trash_and_removes_row() {
+    let db = setup();
+    let service = Mutations::new(&db, DEVICE);
+    service
+        .apply(
+            "m-create",
+            &[json!({"op": "task.create", "id": "t-purge", "title": "回收站里的任务"})],
+            false,
+        )
+        .expect("create");
+
+    // 没软删就彻底删除：拒绝（避免列表里点一下就没）。
+    let error = service
+        .apply(
+            "m-purge-live",
+            &[json!({"op": "task.purge", "id": "t-purge"})],
+            false,
+        )
+        .expect_err("live purge rejected");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM tasks WHERE id = 't-purge'"),
+        1
+    );
+
+    service
+        .apply(
+            "m-delete",
+            &[json!({"op": "task.delete", "id": "t-purge"})],
+            false,
+        )
+        .expect("delete");
+    // 软删后仍能恢复。
+    service
+        .apply(
+            "m-restore",
+            &[json!({"op": "task.restore", "id": "t-purge"})],
+            false,
+        )
+        .expect("restore");
+
+    service
+        .apply(
+            "m-delete-2",
+            &[json!({"op": "task.delete", "id": "t-purge"})],
+            false,
+        )
+        .expect("delete 2");
+    service
+        .apply(
+            "m-purge",
+            &[json!({"op": "task.purge", "id": "t-purge"})],
+            false,
+        )
+        .expect("purge");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM tasks WHERE id = 't-purge'"),
+        0
+    );
+}
+
+#[test]
+fn purge_expired_trash_keeps_recent_rows() {
+    let db = setup();
+    let service = Mutations::new(&db, DEVICE);
+    service
+        .apply(
+            "m-create",
+            &[json!({"op": "task.create", "id": "t-old", "title": "很久以前删的"})],
+            false,
+        )
+        .expect("create");
+    service
+        .apply(
+            "m-delete",
+            &[json!({"op": "task.delete", "id": "t-old"})],
+            false,
+        )
+        .expect("delete");
+    // 手改软删时间：40 天前（超过 30 天保留期）。
+    db.conn()
+        .execute(
+            "UPDATE tasks SET deleted_at = datetime('now', '-40 days') WHERE id = 't-old'",
+            [],
+        )
+        .expect("backdate");
+    service
+        .apply(
+            "m-create-2",
+            &[json!({"op": "task.create", "id": "t-new", "title": "刚删的"})],
+            false,
+        )
+        .expect("create 2");
+    service
+        .apply(
+            "m-delete-2",
+            &[json!({"op": "task.delete", "id": "t-new"})],
+            false,
+        )
+        .expect("delete 2");
+
+    let removed = qs_store::mutation::purge_expired_trash(&db).expect("sweep");
+    assert_eq!(removed, 1);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM tasks WHERE id = 't-old'"),
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM tasks WHERE id = 't-new'"),
+        1
+    );
+}
+
+#[test]
+fn bundle_creates_parent_and_marks_children_then_unbundle_undoes() {
+    let db = setup();
+    let service = Mutations::new(&db, DEVICE);
+    service
+        .apply(
+            "m-create",
+            &[
+                json!({"op": "task.create", "id": "t-a", "title": "写周报"}),
+                json!({"op": "task.create", "id": "t-b", "title": "改标题"}),
+                json!({"op": "task.create", "id": "t-c", "title": "别的"}),
+            ],
+            false,
+        )
+        .expect("create");
+
+    service
+        .apply(
+            "m-bundle",
+            &[json!({"op": "task.bundle", "id": "b-1", "ids": ["t-a", "t-b"]})],
+            false,
+        )
+        .expect("bundle");
+
+    let bundle_of = |id: &str| -> Option<String> {
+        db.conn()
+            .query_row("SELECT bundle_id FROM tasks WHERE id = ?1", [id], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .expect("bundle_id")
+    };
+    assert_eq!(bundle_of("t-a").as_deref(), Some("b-1"));
+    assert_eq!(bundle_of("t-b").as_deref(), Some("b-1"));
+    assert_eq!(bundle_of("t-c"), None, "没选中的任务不进组");
+    // 组行是普通任务：标题默认「第一项 等 N 项」，且排在子项前面。
+    let title: String = db
+        .conn()
+        .query_row("SELECT title FROM tasks WHERE id = 'b-1'", [], |row| {
+            row.get(0)
+        })
+        .expect("bundle title");
+    assert_eq!(title, "写周报 等 2 项");
+    let bundle_sort = task_sort(&db, "b-1");
+    assert!(bundle_sort < task_sort(&db, "t-a"));
+
+    // 已经在组里的任务不能再组一层。
+    let error = service
+        .apply(
+            "m-bundle-again",
+            &[json!({"op": "task.bundle", "id": "b-2", "ids": ["t-a", "t-c"]})],
+            false,
+        )
+        .expect_err("nested bundle rejected");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+
+    // 解散：子项回列表，组行软删。
+    service
+        .apply(
+            "m-unbundle",
+            &[json!({"op": "task.unbundle", "id": "b-1"})],
+            false,
+        )
+        .expect("unbundle");
+    assert_eq!(bundle_of("t-a"), None);
+    assert_eq!(bundle_of("t-b"), None);
+    let deleted: Option<String> = db
+        .conn()
+        .query_row("SELECT deleted_at FROM tasks WHERE id = 'b-1'", [], |row| {
+            row.get(0)
+        })
+        .expect("bundle deleted_at");
+    assert!(deleted.is_some(), "组行解散后进回收站");
+}
+
+#[test]
+fn bundle_requires_two_ids_and_rejects_non_bundle_unbundle() {
+    let db = setup();
+    let service = Mutations::new(&db, DEVICE);
+    service
+        .apply(
+            "m-create",
+            &[json!({"op": "task.create", "id": "t-only", "title": "只有一个"})],
+            false,
+        )
+        .expect("create");
+
+    let error = service
+        .apply(
+            "m-bundle-one",
+            &[json!({"op": "task.bundle", "ids": ["t-only"]})],
+            false,
+        )
+        .expect_err("single id rejected");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+
+    let error = service
+        .apply(
+            "m-unbundle-plain",
+            &[json!({"op": "task.unbundle", "id": "t-only"})],
+            false,
+        )
+        .expect_err("plain task rejected");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+}

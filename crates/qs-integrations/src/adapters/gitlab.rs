@@ -82,6 +82,7 @@ impl GitLabAdapter {
                 },
                 "timeout_ms": {
                     "type": "integer",
+                    "x-common": true,
                     "description": "单次 HTTP 超时（毫秒），上限 30000（ADR-0011 适配器单次运行 ≤30s）",
                     "default": 10_000
                 },

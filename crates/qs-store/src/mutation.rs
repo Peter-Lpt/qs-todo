@@ -295,6 +295,16 @@ enum Op {
     Reorder {
         ids: Vec<String>,
     },
+    /// 合成任务组（ADR-0019）：建一个组行（父任务），把 ids 的子项挂上去。
+    Bundle {
+        id: Option<String>,
+        ids: Vec<String>,
+        title: Option<String>,
+    },
+    /// 解散任务组：子项 bundle_id 清空，组行软删。
+    Unbundle {
+        id: String,
+    },
     Complete {
         id: String,
         done_source: Option<String>,
@@ -310,6 +320,10 @@ enum Op {
         id: String,
     },
     Restore {
+        id: String,
+    },
+    /// 回收站里彻底删除（硬删，不可恢复）；只允许对已软删的任务调用。
+    Purge {
         id: String,
     },
     Attach {
@@ -389,6 +403,8 @@ struct TaskDraft {
     url: Option<String>,
     /// 详情面板的描述（纯文本，可空）。
     description: Option<String>,
+    /// 扩展位（ADR-0008）：来源附带的原始元数据（如禅道 openedDate）。
+    ext: Option<Value>,
     tags: Option<Value>,
     sort: Option<i64>,
     /// 可选显式 id（种子/回放用；缺省生成 ULID）。
@@ -398,14 +414,15 @@ struct TaskDraft {
 impl Op {
     fn entity_ref(&self) -> Option<(&'static str, &str)> {
         match self {
-            Op::Create(_) => None,      // 新建实体没有批次内 id 冲突
-            Op::Reorder { .. } => None, // 一个 op 覆盖多实体，id 重复在 parse 阶段校验
+            Op::Create(_) => None, // 新建实体没有批次内 id 冲突
+            Op::Reorder { .. } | Op::Bundle { .. } | Op::Unbundle { .. } => None, // 一个 op 覆盖多实体，id 校验在 parse/apply 阶段
             Op::Note { id, .. }
             | Op::Update { id, .. }
             | Op::Complete { id, .. }
             | Op::Reopen { id }
             | Op::Delete { id }
-            | Op::Restore { id } => Some(("task", id)),
+            | Op::Restore { id }
+            | Op::Purge { id } => Some(("task", id)),
             Op::Attach { .. } => None, // 新建 execution，无批次内 id 冲突
             Op::Heartbeat { execution_id } | Op::Lost { execution_id } => {
                 Some(("execution", execution_id))
@@ -442,6 +459,7 @@ fn parse_op(raw: &Value) -> Result<Op, QsError> {
                 external_id: optional_str(raw, "external_id")?,
                 url: optional_url(raw, "url")?,
                 description: optional_str(raw, "description")?,
+                ext: optional_object(raw, "ext")?,
                 tags: raw.get("tags").cloned().filter(|v| !v.is_null()),
                 sort: raw["sort"].as_i64(),
             }))
@@ -512,6 +530,49 @@ fn parse_op(raw: &Value) -> Result<Op, QsError> {
             }
             Ok(Op::Reorder { ids })
         }
+        "task.bundle" => {
+            let Some(items) = raw.get("ids").and_then(Value::as_array) else {
+                return Err(QsError::with_details(
+                    ErrorCode::InvalidArgument,
+                    "task.bundle requires ids array",
+                    json!({ "op": name, "field": "ids" }),
+                ));
+            };
+            let mut ids = Vec::with_capacity(items.len());
+            let mut seen: HashSet<&str> = HashSet::new();
+            for item in items {
+                let id = item.as_str().ok_or_else(|| {
+                    QsError::with_details(
+                        ErrorCode::InvalidArgument,
+                        "task.bundle requires ids to be strings",
+                        json!({ "op": name, "field": "ids" }),
+                    )
+                })?;
+                if !seen.insert(id) {
+                    return Err(QsError::with_details(
+                        ErrorCode::InvalidArgument,
+                        "task.bundle ids must be unique",
+                        json!({ "op": name, "field": "ids", "id": id }),
+                    ));
+                }
+                ids.push(id.to_owned());
+            }
+            if ids.len() < 2 {
+                return Err(QsError::with_details(
+                    ErrorCode::InvalidArgument,
+                    "task.bundle requires at least two ids",
+                    json!({ "op": name, "field": "ids" }),
+                ));
+            }
+            Ok(Op::Bundle {
+                id: optional_str(raw, "id")?,
+                ids,
+                title: optional_str(raw, "title")?,
+            })
+        }
+        "task.unbundle" => Ok(Op::Unbundle {
+            id: required_str(raw, "id")?,
+        }),
         "task.complete" => Ok(Op::Complete {
             id: required_str(raw, "id")?,
             done_source: optional_str(raw, "done_source")?,
@@ -527,6 +588,9 @@ fn parse_op(raw: &Value) -> Result<Op, QsError> {
             id: required_str(raw, "id")?,
         }),
         "task.restore" => Ok(Op::Restore {
+            id: required_str(raw, "id")?,
+        }),
+        "task.purge" => Ok(Op::Purge {
             id: required_str(raw, "id")?,
         }),
         "execution.attach" => Ok(Op::Attach {
@@ -739,6 +803,19 @@ fn optional_url(raw: &Value, field: &str) -> Result<Option<String>, QsError> {
     Ok(optional_str(raw, field)?.and_then(|s| normalize_url(&s)))
 }
 
+/// 可选 JSON 对象（`ext`：契约里始终是对象，缺省/null 视为没有）。
+fn optional_object(raw: &Value, field: &str) -> Result<Option<Value>, QsError> {
+    match raw.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value @ Value::Object(_)) => Ok(Some(value.clone())),
+        Some(_) => Err(QsError::with_details(
+            ErrorCode::InvalidArgument,
+            format!("{field} must be an object"),
+            json!({ "field": field }),
+        )),
+    }
+}
+
 fn optional_bool(raw: &Value, field: &str, default: bool) -> Result<bool, QsError> {
     match raw.get(field) {
         None | Some(Value::Null) => Ok(default),
@@ -824,6 +901,7 @@ struct TaskRow {
     description: Option<String>,
     sort: i64,
     deleted_at: Option<String>,
+    bundle_id: Option<String>,
 }
 
 struct ExecutionRow {
@@ -853,8 +931,26 @@ fn require_execution(tx: &Transaction<'_>, id: &str, op: &str) -> Result<Executi
     })
 }
 
+/// 回收站保留天数（ADR-0018）：超过这个天数的软删任务由 serve 定时彻底删除。
+pub const TRASH_KEEP_DAYS: i64 = 30;
+
+/// 清掉回收站里超过保留期的任务，返回删除行数（serve 启动时与每小时各跑一次）。
+///
+/// 只删 `tasks` 行：事件/执行记录作为审计历史保留，不做级联删除。
+pub fn purge_expired_trash(db: &Db) -> Result<usize, qs_core::QsError> {
+    let conn = db.conn();
+    let deleted = conn
+        .execute(
+            "DELETE FROM tasks WHERE deleted_at IS NOT NULL \
+             AND julianday(deleted_at) < julianday('now') - ?1",
+            [TRASH_KEEP_DAYS],
+        )
+        .map_err(db_err)?;
+    Ok(deleted)
+}
+
 const TASK_COLUMNS: &str = "title, status, priority, group_id, due_at, completed_at, done_source, \
-     tags, sort, deleted_at, state, url, description";
+     tags, sort, deleted_at, state, url, description, bundle_id";
 
 fn load_task(tx: &Transaction<'_>, id: &str) -> Result<Option<TaskRow>, QsError> {
     tx.query_row(
@@ -875,6 +971,7 @@ fn load_task(tx: &Transaction<'_>, id: &str) -> Result<Option<TaskRow>, QsError>
                 state: row.get(10)?,
                 url: row.get(11)?,
                 description: row.get(12)?,
+                bundle_id: row.get(13)?,
             })
         },
     )
@@ -1020,6 +1117,17 @@ fn apply_op(
         }
         Op::Update { id, fields } => apply_update(tx, mutation_id, id, fields, at, device_id, out),
         Op::Reorder { ids } => apply_reorder(tx, mutation_id, ids, at, device_id, out),
+        Op::Bundle { id, ids, title } => apply_bundle(
+            tx,
+            mutation_id,
+            id.as_deref(),
+            ids,
+            title.as_deref(),
+            at,
+            device_id,
+            out,
+        ),
+        Op::Unbundle { id } => apply_unbundle(tx, mutation_id, id, at, device_id, out),
         Op::Complete { id, done_source } => {
             complete_task(
                 tx,
@@ -1112,6 +1220,36 @@ fn apply_op(
                 tx,
                 mutation_id,
                 ck("task", id, "task.restore"),
+                fields,
+                at,
+                device_id,
+                out,
+            )
+        }
+        Op::Purge { id } => {
+            let Some(row) = load_task(tx, id)? else {
+                return Err(QsError::with_details(
+                    ErrorCode::NotFound,
+                    "task not found",
+                    json!({ "entity": "task", "entity_id": id, "op": "task.purge" }),
+                ));
+            };
+            if row.deleted_at.is_none() {
+                // 没进回收站的任务只能先软删，避免误删在列表里点一下就没。
+                return Err(QsError::with_details(
+                    ErrorCode::InvalidArgument,
+                    "task is not in trash",
+                    json!({ "entity": "task", "entity_id": id, "op": "task.purge" }),
+                ));
+            }
+            tx.execute("DELETE FROM tasks WHERE id = ?1", [id])
+                .map_err(db_err)?;
+            let mut fields = Map::new();
+            fields.insert("id".to_owned(), json!(id));
+            push_change(
+                tx,
+                mutation_id,
+                ck("task", id, "task.purge"),
                 fields,
                 at,
                 device_id,
@@ -1539,11 +1677,15 @@ fn create_task(
         .tags
         .as_ref()
         .map_or_else(|| "[]".to_owned(), ToString::to_string);
+    let ext = draft
+        .ext
+        .as_ref()
+        .map_or_else(|| "{}".to_owned(), ToString::to_string);
     tx.execute(
         "INSERT INTO tasks
-           (id, rev, title, status, priority, group_id, due_at, tags, sort, state,
+           (id, rev, title, status, priority, group_id, due_at, tags, ext, sort, state,
             source_id, external_id, url, description, created_at, updated_at)
-         VALUES (?1, 1, ?2, 'todo', ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, ?12, ?12)",
+         VALUES (?1, 1, ?2, 'todo', ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10, ?11, ?12, ?13, ?13)",
         params![
             id,
             draft.title,
@@ -1551,6 +1693,7 @@ fn create_task(
             draft.group_id,
             draft.due_at,
             tags,
+            ext,
             draft.sort.unwrap_or(0),
             draft.source_id,
             draft.external_id,
@@ -1587,6 +1730,11 @@ fn create_task(
             "description".to_owned(),
             diff_entry(None, Some(description)),
         );
+    }
+    if let Some(ext) = &draft.ext {
+        // 变更日志里 ext 记 JSON 文本（diff_entry 只收字符串）。
+        let ext_text = ext.to_string();
+        fields.insert("ext".to_owned(), diff_entry(None, Some(&ext_text)));
     }
     fields.insert("created_at".to_owned(), diff_entry(None, Some(at)));
     push_change(
@@ -2262,6 +2410,7 @@ fn fire_trigger(
                     external_id: None,
                     url: None,
                     description: None,
+                    ext: None,
                     tags: None,
                     sort: None,
                 };
@@ -2300,6 +2449,7 @@ fn fire_trigger(
                 external_id: None,
                 url: None,
                 description: None,
+                ext: None,
                 tags: None,
                 sort: None,
             };
@@ -2561,6 +2711,166 @@ fn apply_reorder(
         )?;
     }
     Ok(())
+}
+
+/// 合成任务组：建一个组行（父任务），再让子项的 `bundle_id` 指向它。
+///
+/// 组行是**普通任务**（能带标题/描述/执行绑定），列表靠「有没有子项指向我」认出它是组。
+/// 层次只允许一层：子项本身不能再有子项，子项也不能已经在别的组里。
+#[allow(clippy::too_many_arguments)]
+fn apply_bundle(
+    tx: &Transaction<'_>,
+    mutation_id: &str,
+    id: Option<&str>,
+    ids: &[String],
+    title: Option<&str>,
+    at: &str,
+    device_id: &str,
+    out: &mut Vec<Value>,
+) -> Result<(), QsError> {
+    let mut rows = Vec::with_capacity(ids.len());
+    for child in ids {
+        let row = require_live_task(tx, child, "task.bundle")?;
+        if row.bundle_id.is_some() {
+            return Err(QsError::with_details(
+                ErrorCode::InvalidArgument,
+                "task is already in a bundle",
+                json!({ "op": "task.bundle", "entity": "task", "entity_id": child }),
+            ));
+        }
+        rows.push(row);
+    }
+    let parent = id.map_or_else(|| qs_core::new_id().to_string(), str::to_owned);
+    if load_task(tx, &parent)?.is_some() {
+        return Err(QsError::with_details(
+            ErrorCode::InvalidArgument,
+            "bundle id already exists",
+            json!({ "op": "task.bundle", "entity": "task", "entity_id": parent }),
+        ));
+    }
+    // 标题默认取第一项的标题，多于一项时补「等 N 项」——不弹窗也能有个能读的名字。
+    let title = match title.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => text.to_owned(),
+        None if ids.len() > 1 => format!("{} 等 {} 项", rows[0].title, ids.len()),
+        None => rows[0].title.clone(),
+    };
+    // 组行排在子项前面（子项顺序不变）。
+    let sort = rows.iter().map(|row| row.sort).min().unwrap_or(0) - 1;
+    tx.execute(
+        "INSERT INTO tasks
+           (id, rev, title, status, priority, group_id, due_at, tags, ext, sort, state,
+            created_at, updated_at)
+         VALUES (?1, 1, ?2, 'todo', NULL, ?3, NULL, '[]', '{}', ?4, 'open', ?5, ?5)",
+        params![parent, title, rows[0].group_id, sort, at],
+    )
+    .map_err(db_err)?;
+    let mut fields = Map::new();
+    fields.insert("title".to_owned(), diff_entry(None, Some(&title)));
+    fields.insert("status".to_owned(), diff_entry(None, Some("todo")));
+    fields.insert("state".to_owned(), diff_entry(None, Some("open")));
+    fields.insert("created_at".to_owned(), diff_entry(None, Some(at)));
+    push_change(
+        tx,
+        mutation_id,
+        ck("task", &parent, "task.bundle"),
+        fields,
+        at,
+        device_id,
+        out,
+    )?;
+    for child in ids {
+        tx.execute(
+            "UPDATE tasks SET bundle_id = ?1, rev = rev + 1, updated_at = ?2 WHERE id = ?3",
+            params![parent, at, child],
+        )
+        .map_err(db_err)?;
+        let mut fields = Map::new();
+        fields.insert(
+            "bundle_id".to_owned(),
+            json!({ "was": Value::Null, "now": Value::String(parent.clone()) }),
+        );
+        push_change(
+            tx,
+            mutation_id,
+            ck("task", child, "task.bundle"),
+            fields,
+            at,
+            device_id,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+/// 解散任务组：子项清空 `bundle_id` 回到列表，组行本身软删（它只是组的载体）。
+fn apply_unbundle(
+    tx: &Transaction<'_>,
+    mutation_id: &str,
+    id: &str,
+    at: &str,
+    device_id: &str,
+    out: &mut Vec<Value>,
+) -> Result<(), QsError> {
+    require_live_task(tx, id, "task.unbundle")?;
+    let children: Vec<String> = {
+        let mut statement = tx
+            .prepare(
+                "SELECT id FROM tasks WHERE bundle_id = ?1 AND deleted_at IS NULL ORDER BY sort, id",
+            )
+            .map_err(db_err)?;
+        let rows = statement
+            .query_map([id], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)?
+    };
+    if children.is_empty() {
+        return Err(QsError::with_details(
+            ErrorCode::InvalidArgument,
+            "task is not a bundle",
+            json!({ "op": "task.unbundle", "entity": "task", "entity_id": id }),
+        ));
+    }
+    for child in &children {
+        tx.execute(
+            "UPDATE tasks SET bundle_id = NULL, rev = rev + 1, updated_at = ?1 WHERE id = ?2",
+            params![at, child],
+        )
+        .map_err(db_err)?;
+        let mut fields = Map::new();
+        fields.insert(
+            "bundle_id".to_owned(),
+            json!({ "was": Value::String(id.to_owned()), "now": Value::Null }),
+        );
+        push_change(
+            tx,
+            mutation_id,
+            ck("task", child, "task.unbundle"),
+            fields,
+            at,
+            device_id,
+            out,
+        )?;
+    }
+    tx.execute(
+        "UPDATE tasks SET deleted_at = ?1, rev = rev + 1, updated_at = ?1 WHERE id = ?2",
+        params![at, id],
+    )
+    .map_err(db_err)?;
+    let mut fields = Map::new();
+    fields.insert(
+        "deleted_at".to_owned(),
+        json!({ "was": Value::Null, "now": Value::String(at.to_owned()) }),
+    );
+    push_change(
+        tx,
+        mutation_id,
+        ck("task", id, "task.unbundle"),
+        fields,
+        at,
+        device_id,
+        out,
+    )
 }
 
 fn apply_update(

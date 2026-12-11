@@ -236,3 +236,44 @@ fn non_matching_item_does_not_fire() {
         0
     );
 }
+
+#[test]
+fn ingested_item_ext_lands_in_items_table_and_inbox_view() {
+    let (qs, local) = setup();
+    let mut with_ext = item("zt-ext-1", "带来源创建时间");
+    with_ext["ext"] = json!({ "openedDate": "2025-12-31T10:00:00Z" });
+    let mut bad_ext = item("zt-ext-2", "ext 非对象");
+    bad_ext["ext"] = json!("不是对象");
+    let outcome = ingest::apply(
+        &qs,
+        &local,
+        &ingest_request("ing-ext", vec![with_ext, bad_ext]),
+    )
+    .expect("ingest");
+    assert_eq!(outcome.created, 2, "ext 脏数据不能丢 item");
+
+    let stored = |external: &str| -> String {
+        qs.conn()
+            .query_row(
+                "SELECT ext FROM items WHERE external_id = ?1",
+                [external],
+                |row| row.get(0),
+            )
+            .expect("items.ext")
+    };
+    assert_eq!(
+        stored("zt-ext-1"),
+        r#"{"openedDate":"2025-12-31T10:00:00Z"}"#
+    );
+    assert_eq!(stored("zt-ext-2"), "{}", "非对象按空对象");
+
+    let params: std::collections::HashMap<String, String> =
+        [("fields".to_owned(), "external_id,ext".to_owned())].into();
+    let view = qs_store::query::run(&qs, "inbox", &params).expect("inbox view");
+    let row = view
+        .items
+        .iter()
+        .find(|row| row["external_id"] == "zt-ext-1")
+        .expect("item row");
+    assert_eq!(row["ext"], json!({ "openedDate": "2025-12-31T10:00:00Z" }));
+}

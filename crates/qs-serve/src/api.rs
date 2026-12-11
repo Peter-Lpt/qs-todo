@@ -75,6 +75,10 @@ pub struct StubState {
     pub local_db: Option<qs_store::Db>,
     /// 数据目录（凭据文件落 `<data_dir>/creds/`；`None` 时按 QS_DATA_DIR/HOME 推导）。
     pub data_dir: Option<PathBuf>,
+    /// 项目配置文件路径（ADR-0020）；`None` = 未启用项目配置，改动后不回写文件。
+    pub config_path: Option<PathBuf>,
+    /// 回写项目配置用的服务端参数（启动时实际生效的 addr/token/data_dir）。
+    pub project_server: qs_core::config::ServerConfig,
 }
 
 /// 已落下的一批变更（幂等/undo 判定用）。
@@ -235,11 +239,25 @@ pub fn router_with_db_at(
     local_db: qs_store::Db,
     data_dir: Option<PathBuf>,
 ) -> Router {
+    router_with_db_at_config(token, db, local_db, data_dir, None, Default::default())
+}
+
+/// 同 `router_with_db_at`，另接项目配置（ADR-0020）：改动后回写 `config/qs.config.json`。
+pub fn router_with_db_at_config(
+    token: Option<String>,
+    db: qs_store::Db,
+    local_db: qs_store::Db,
+    data_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    project_server: qs_core::config::ServerConfig,
+) -> Router {
     let mut state = StubState::seeded();
     state.token = token;
     state.db = Some(db);
     state.local_db = Some(local_db);
     state.data_dir = data_dir;
+    state.config_path = config_path;
+    state.project_server = project_server;
     router(Arc::new(Mutex::new(state)))
 }
 
@@ -261,7 +279,10 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/ingest", post(ingest))
         .route("/v1/settings", get(settings_get).patch(settings_update))
         .route("/v1/sources", get(sources_list).post(sources_create))
-        .route("/v1/sources/{id}", patch(sources_update))
+        .route(
+            "/v1/sources/{id}",
+            patch(sources_update).delete(sources_delete),
+        )
         .route("/v1/sources/{id}/enable", post(source_enable))
         .route("/v1/sources/{id}/disable", post(source_disable))
         .route("/v1/sources/{id}/test", post(source_test))
@@ -436,6 +457,8 @@ impl StubState {
             chain_db: None,
             local_db: None,
             data_dir: None,
+            config_path: None,
+            project_server: qs_core::config::ServerConfig::default(),
         }
     }
 }
@@ -584,6 +607,8 @@ async fn capabilities() -> Response {
 ///
 /// `items` 按 `kind` 字典序；`push_only` 的模板只需展示名，不渲染凭据字段。
 async fn integrations_list() -> Response {
+    let common_schema = qs_integrations::config::common_schema();
+    let common_defaults = qs_integrations::config::common_defaults();
     let items: Vec<Value> = templates()
         .into_iter()
         .map(|template| {
@@ -600,6 +625,10 @@ async fn integrations_list() -> Response {
     json_ok(json!({
         "version": INTEGRATIONS_VERSION,
         "items": items,
+        // 集成通用配置（ADR-0020）：GUI 的「通用配置」区用这份 schema 渲染，
+        // 单个源的 schema 里同名字段带 `x-common`，界面据此隐藏。
+        "common_schema": common_schema,
+        "common_defaults": common_defaults,
     }))
 }
 
@@ -633,6 +662,7 @@ async fn view_named(
             view.as_str(),
             "today"
                 | "tasks"
+                | "trash"
                 | "inbox"
                 | "executions"
                 | "summary-stats"
@@ -646,6 +676,20 @@ async fn view_named(
     }
     match view.as_str() {
         "today" | "tasks" => build_tasks_view(&guard, &view, &query),
+        // 桩模式没有真库：回收站返回空列表（真库路径在上面）。
+        "trash" => {
+            let spec = views::view("trash").expect("view registry is static");
+            let fields = match parse_fields(&query, spec) {
+                Ok(Some(fields)) => fields,
+                Ok(None) => spec.default_fields.to_vec(),
+                Err(err) => return err_response(err),
+            };
+            let format = match parse_format(&query) {
+                Ok(format) => format,
+                Err(err) => return err_response(err),
+            };
+            empty_view("trash", &fields, format)
+        }
         "inbox" | "executions" | "sources" | "summary-stats" => {
             let spec = views::view(&view).expect("view registry is static");
             let fields = match parse_fields(&query, spec) {
@@ -809,6 +853,10 @@ fn command_ops(command: &str, args: &Value) -> std::result::Result<Vec<Value>, Q
             if let Some(tags) = optional_tags(command, args)? {
                 op.insert("tags".to_owned(), tags);
             }
+            // 来源扩展位（ADR-0008）：只透传 JSON 对象；非对象交给 store 校验，这里不猜。
+            if let Some(ext) = args.get("ext").filter(|value| value.is_object()) {
+                op.insert("ext".to_owned(), ext.clone());
+            }
         }
         "task.update" => {
             op.insert("op".to_owned(), json!("task.update"));
@@ -862,7 +910,30 @@ fn command_ops(command: &str, args: &Value) -> std::result::Result<Vec<Value>, Q
             let done_source = args["done_source"].as_str().unwrap_or("user");
             op.insert("done_source".to_owned(), json!(done_source));
         }
-        "task.reopen" | "task.delete" | "task.restore" => {
+        "task.unbundle" => {
+            op.insert("op".to_owned(), json!("task.unbundle"));
+            op.insert("id".to_owned(), json!(required("id")?));
+        }
+        "task.bundle" => {
+            let Some(items) = args["ids"].as_array() else {
+                return Err(missing_arg(command, "ids"));
+            };
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                let id = item.as_str().ok_or_else(|| {
+                    QsError::with_details(
+                        ErrorCode::InvalidArgument,
+                        "ids must be an array of task id strings",
+                        json!({ "command": command, "field": "ids" }),
+                    )
+                })?;
+                ids.push(json!(id));
+            }
+            op.insert("op".to_owned(), json!("task.bundle"));
+            op.insert("ids".to_owned(), Value::Array(ids));
+            copy_optional_strs(&mut op, args, &["title", "id"]);
+        }
+        "task.reopen" | "task.delete" | "task.restore" | "task.purge" => {
             let name = command.trim_start_matches("task.");
             op.insert("op".to_owned(), json!(format!("task.{name}")));
             op.insert("id".to_owned(), json!(required("id")?));
@@ -1977,7 +2048,10 @@ async fn sources_create(State(state): State<Shared>, Json(body): Json<Value>) ->
     };
     let data_dir = data_dir_of(&guard);
     match store_sources::create(local, &body, &data_dir) {
-        Ok(source) => json_ok(json!({ "version": version::SOURCES, "item": source })),
+        Ok(source) => {
+            mirror_project_config(&guard);
+            json_ok(json!({ "version": version::SOURCES, "item": source }))
+        }
         Err(StoreError::Core(err)) => err_response(err),
         Err(other) => store_error(other),
     }
@@ -2000,10 +2074,43 @@ async fn sources_update(
     };
     let data_dir = data_dir_of(&guard);
     match store_sources::update(local, &id, &body, &data_dir) {
-        Ok(source) => json_ok(json!({ "version": version::SOURCES, "item": source })),
+        Ok(source) => {
+            mirror_project_config(&guard);
+            json_ok(json!({ "version": version::SOURCES, "item": source }))
+        }
         Err(StoreError::Core(err)) => err_response(err),
         Err(other) => store_error(other),
     }
+}
+
+/// `DELETE /v1/sources/{id}`：删集成（注册表 + 游标 + 凭据文件），未知源 404。
+async fn sources_delete(State(state): State<Shared>, Path(id): Path<String>) -> Response {
+    let guard = match lock_state(&state) {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
+    let Some(local) = guard.local_db.as_ref() else {
+        return source_not_found(&id);
+    };
+    let data_dir = data_dir_of(&guard);
+    match store_sources::delete(local, &id, &data_dir) {
+        Ok(true) => {
+            mirror_project_config(&guard);
+            json_ok(json!({ "version": version::SOURCES, "deleted": true, "id": id }))
+        }
+        Ok(false) => source_not_found(&id),
+        Err(StoreError::Core(err)) => err_response(err),
+        Err(other) => store_error(other),
+    }
+}
+
+/// 未知源统一 404 形状（poll / delete 共用文案，契约 fixture 按这个断言）。
+fn source_not_found(id: &str) -> Response {
+    err_response(QsError::with_details(
+        ErrorCode::NotFound,
+        format!("source not found: {id}"),
+        json!({ "source": id }),
+    ))
 }
 
 async fn source_enable(State(state): State<Shared>, Path(id): Path<String>) -> Response {
@@ -2027,7 +2134,10 @@ async fn source_toggle(state: Shared, id: String, enabled: bool) -> Response {
         ));
     };
     match store_sources::set_enabled(local, &id, enabled) {
-        Ok(source) => json_ok(json!({ "version": version::SOURCES, "item": source })),
+        Ok(source) => {
+            mirror_project_config(&guard);
+            json_ok(json!({ "version": version::SOURCES, "item": source }))
+        }
         Err(StoreError::Core(err)) => err_response(err),
         Err(other) => store_error(other),
     }
@@ -2063,9 +2173,30 @@ async fn settings_update(State(state): State<Shared>, Json(body): Json<Value>) -
         ));
     };
     match store_settings::update(local, &body) {
-        Ok(settings) => json_ok(settings.to_json()),
+        Ok(settings) => {
+            mirror_project_config(&guard);
+            json_ok(settings.to_json())
+        }
         Err(StoreError::Core(err)) => err_response(err),
         Err(other) => store_error(other),
+    }
+}
+
+/// 源/设置改动后把设备库现状回写项目配置（ADR-0020）；没启用项目配置时是 no-op。
+///
+/// 回写失败只记日志：配置文件是镜像，不能因此让界面上的改动失败。
+fn mirror_project_config(state: &StubState) {
+    let Some(local) = state.local_db.as_ref() else {
+        return;
+    };
+    let data_dir = data_dir_of(state);
+    if let Err(error) = crate::project_config::persist(
+        local,
+        &data_dir,
+        state.config_path.as_deref(),
+        &state.project_server,
+    ) {
+        eprintln!("qs-serve: 回写项目配置失败：{error}");
     }
 }
 
@@ -2183,14 +2314,6 @@ async fn source_poll(State(state): State<Shared>, Path(id): Path<String>) -> Res
             json!({ "source": id }),
         )),
     }
-}
-
-fn source_not_found(id: &str) -> Response {
-    err_response(QsError::with_details(
-        ErrorCode::NotFound,
-        format!("source not found: {id}"),
-        json!({ "source": id }),
-    ))
 }
 
 // ---------- ⑥ 命令 ----------

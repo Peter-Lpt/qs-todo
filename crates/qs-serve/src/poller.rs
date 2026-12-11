@@ -13,6 +13,7 @@ use std::path::Path;
 use qs_core::{ErrorCode, QsError};
 use qs_integrations::{AdapterError, FailureKind, PollBatch, SourceSession, TestOutcome};
 use qs_store::ingest as store_ingest;
+use qs_store::settings as store_settings;
 use qs_store::sources as store_sources;
 use qs_store::{Db, StoreError};
 use serde_json::{Value, json};
@@ -67,7 +68,12 @@ pub fn poll_source(shared: &Shared, id: &str) -> Result<Value, PollError> {
         let Some((source, cursor)) = fetch(local, id)? else {
             return Err(PollError::NotFound(id.to_owned()));
         };
-        (source, cursor, data_dir_of(&state))
+        let merged = merge_common(local, &source)?;
+        (
+            source_with_config(source, merged),
+            cursor,
+            data_dir_of(&state),
+        )
     };
 
     // ② 无锁：读凭据文件 + 网络请求。
@@ -103,7 +109,11 @@ pub fn test_source(shared: &Shared, id: &str) -> Result<Value, PollError> {
     }
 
     let credential = credential_for(&data_dir, id)?;
-    let outcome = match SourceSession::new(kind, source["config"].clone(), credential) {
+    let config = {
+        let state = lock(shared)?;
+        merge_common(local_db(&state)?, &source)?
+    };
+    let outcome = match SourceSession::new(kind, config, credential) {
         Ok(session) => session.test_connection(),
         // 配置本身不合法：仍返回结构化测连结果（ok=false），而不是 HTTP 错误。
         Err(error) => TestOutcome::failed(0, error),
@@ -125,6 +135,8 @@ pub fn poll_once(db: &Db, local: &Db, data_dir: &Path, id: &str) -> Result<Value
         return Err(PollError::NotFound(id.to_owned()));
     };
     let credential = credential_for(data_dir, id)?;
+    let merged = merge_common(local, &source)?;
+    let source = source_with_config(source, merged);
     let batch = match run_adapter(&source, credential, cursor.as_deref()) {
         Ok(batch) => batch,
         Err(PollError::Adapter(error)) => {
@@ -167,6 +179,29 @@ pub fn poll_enabled_once(
 }
 
 // ---------- 内部步骤 ----------
+
+/// 集成通用配置（ADR-0020）：fetch 前并进源配置——adapter 仍只看一份完整配置。
+///
+/// 源的显式值优先；通用段没配的键回落到 adapter 自己的默认值。
+fn merge_common(local: &Db, source: &Value) -> Result<Value, PollError> {
+    let common = store_settings::get(local)
+        .map_err(PollError::Store)?
+        .integration_common;
+    let kind = source["kind"].as_str().unwrap_or_default();
+    Ok(qs_integrations::config::merge_common(
+        kind,
+        &source["config"],
+        &common,
+    ))
+}
+
+/// 用合并后的配置替换源快照里的 `config`（其余字段不动）。
+fn source_with_config(mut source: Value, config: Value) -> Value {
+    if let Some(object) = source.as_object_mut() {
+        object.insert("config".to_owned(), config);
+    }
+    source
+}
 
 /// 读源 + 游标（`None` = 源不存在）。
 fn fetch(local: &Db, id: &str) -> Result<Option<(Value, Option<String>)>, PollError> {

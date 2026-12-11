@@ -553,6 +553,7 @@ fn order_by(spec: &ViewSpec, order: ViewOrder) -> &'static str {
         "logs" => "l.created_at DESC, l.id",
         "dispatches" => "d.created_at DESC, d.id",
         "triage" => "r.created_at DESC, r.id",
+        "trash" => "t.deleted_at DESC, t.id",
         _ => "s.updated_at DESC, s.id",
     }
 }
@@ -601,6 +602,11 @@ fn row_to_map(
                     .ok()
                     .filter(Value::is_array)
                     .unwrap_or_else(|| json!([])),
+                // ext 落库是 JSON 对象文本（列 NOT NULL）；空/非法/非对象容错为 {}。
+                ("ext", _) => serde_json::from_str(&s)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({})),
                 _ => json!(s),
             },
             (_, SqlValue::Blob(_)) => Value::Null,
@@ -667,6 +673,8 @@ fn build_where(
         "logs" => "l.deleted_at IS NULL".to_owned(),
         "dispatches" => "d.deleted_at IS NULL".to_owned(),
         "triage" => "r.deleted_at IS NULL".to_owned(),
+        // 回收站：反过来只看软删掉的行（保留 30 天，见 ADR-0018）。
+        "trash" => "t.deleted_at IS NOT NULL".to_owned(),
         _ => "t.deleted_at IS NULL".to_owned(),
     }];
     let mut params = Vec::new();

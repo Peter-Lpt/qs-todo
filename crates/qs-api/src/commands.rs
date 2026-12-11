@@ -10,11 +10,15 @@ pub const COMMAND_NAMES: &[&str] = &[
     "task.add",
     "task.update",
     "task.reorder",
+    "task.bundle",
+    "task.unbundle",
     "task.note",
     "task.done",
     "task.reopen",
     "task.delete",
     "task.restore",
+    // 回收站：彻底删除（不可恢复）；30 天后由 serve 自动清（ADR-0018）。
+    "task.purge",
     "task.list",
     "task.show",
     "session.attach",
@@ -49,13 +53,25 @@ pub fn command_registry() -> Vec<Value> {
                 "due_at": {"type": "string"}, "priority": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "source_id": {"type": "string"}, "external_id": {"type": "string"},
-                "url": {"type": "string"}, "description": {"type": "string"}
+                "url": {"type": "string"}, "description": {"type": "string"},
+                // 扩展位（ADR-0008）：来源元数据，契约里始终是对象。
+                "ext": {"type": "object"}
             }}, "output_schema": batch}),
         json!({"name": "task.update", "scope": "write", "args_schema": {
             "type": "object", "required": ["id"], "properties": task_props}, "output_schema": batch}),
         json!({"name": "task.reorder", "scope": "write", "args_schema": {
             "type": "object", "required": ["ids"], "properties": {
                 "ids": {"type": "array", "items": {"type": "string"}}
+            }}, "output_schema": batch}),
+        json!({"name": "task.bundle", "scope": "write", "args_schema": {
+            "type": "object", "required": ["ids"], "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "title": {"type": "string"},
+                "id": {"type": "string"}
+            }}, "output_schema": batch}),
+        json!({"name": "task.unbundle", "scope": "write", "args_schema": {
+            "type": "object", "required": ["id"], "properties": {
+                "id": {"type": "string"}
             }}, "output_schema": batch}),
         json!({"name": "task.note", "scope": "write", "args_schema": {
             "type": "object", "required": ["id", "text"], "properties": {
@@ -74,6 +90,9 @@ pub fn command_registry() -> Vec<Value> {
             "type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
             "output_schema": batch}),
         json!({"name": "task.restore", "scope": "write", "args_schema": {
+            "type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
+            "output_schema": batch}),
+        json!({"name": "task.purge", "scope": "write", "args_schema": {
             "type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
             "output_schema": batch}),
         json!({"name": "task.list", "scope": "read", "args_schema": {

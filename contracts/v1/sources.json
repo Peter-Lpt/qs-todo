@@ -48,6 +48,29 @@
           }
         }
       }
+    },
+    {
+      "name": "反例：删除未知源 → 404",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/sources/nope",
+        "query": {}
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "not_found",
+            "message": "source not found: nope",
+            "details": {
+              "source": "nope"
+            }
+          }
+        }
+      }
     }
   ]
 }

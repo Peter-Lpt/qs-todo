@@ -15,3 +15,9 @@ secrets/
 # 本地私有笔记 / 素材：只作开发输入，不进仓库
 /docs/private/
 /docs/cpui-0.1.4-window-facts.md
+
+# 项目配置：真实文件含凭据，只提交 example
+/config/qs.config.json
+
+# GUI 截图：离屏渲染产物（scripts/ui-audit.sh 会写 target/ui-audit）；只做本地核对，不入库
+/docs/screenshots/

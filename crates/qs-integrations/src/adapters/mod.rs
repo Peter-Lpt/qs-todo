@@ -73,6 +73,7 @@ fn external_path_or(
 pub(crate) fn python_property() -> Value {
     json!({
         "type": "string",
+        "x-common": true,
         "description": "Python 解释器（脚本用标准库，python3 即可）",
         "default": "python3"
     })
@@ -82,6 +83,7 @@ pub(crate) fn python_property() -> Value {
 pub(crate) fn timeout_property(default: i64, hint: &str) -> Value {
     json!({
         "type": "integer",
+        "x-common": true,
         "description": format!("{hint}（毫秒），默认 {default}，夹到 [100, 30000]"),
         "default": default
     })
@@ -91,6 +93,7 @@ pub(crate) fn timeout_property(default: i64, hint: &str) -> Value {
 pub(crate) fn external_path_property(hint: &str, env: &str) -> Value {
     json!({
         "type": "string",
+        "x-common": true,
         "description": format!("{hint}：留空读环境变量 {env}；两者都缺则报配置错（支持 ~ 展开）"),
         "default": ""
     })

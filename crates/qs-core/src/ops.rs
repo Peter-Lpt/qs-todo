@@ -8,10 +8,14 @@ pub const OPS: &[&str] = &[
     "task.update",
     // task-11：批量手动排序（一个批次一条 mutation，每行一条 change）。
     "task.reorder",
+    "task.bundle",
+    "task.unbundle",
     "task.complete",
     "task.reopen",
     "task.delete",
     "task.restore",
+    // 回收站：彻底删除已软删的任务（ADR-0018）。
+    "task.purge",
     "task.note",
     "group.create",
     "group.rename",

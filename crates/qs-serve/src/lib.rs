@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 pub mod api;
 pub mod poller;
+pub mod project_config;
 pub mod scheduler;
 
 /// 默认数据目录：`QS_DATA_DIR` 优先，否则 `$HOME/.qs-todo`。

@@ -1,6 +1,7 @@
 {
   "properties": {
     "cli": {
+      "x-common": true,
       "default": "",
       "description": "WPS CLI 可执行文件的路径：留空读环境变量 QS_WPS_CLI；两者都缺则报配置错（支持 ~ 展开）",
       "type": "string"
@@ -20,11 +21,13 @@
       "type": "string"
     },
     "python": {
+      "x-common": true,
       "default": "python3",
       "description": "Python 解释器（脚本用标准库，python3 即可）",
       "type": "string"
     },
     "resolve_script": {
+      "x-common": true,
       "default": "",
       "description": "链接解析脚本的路径（把分享链接换成 drive_id/file_id）：留空读环境变量 QS_WPS_RESOLVE_SCRIPT；两者都缺则报配置错（支持 ~ 展开）",
       "type": "string"
@@ -39,6 +42,7 @@
       "type": "string"
     },
     "timeout_ms": {
+      "x-common": true,
       "default": 25000,
       "description": "单次 CLI 调用超时（毫秒），默认 25000，夹到 [100, 30000]",
       "type": "integer"

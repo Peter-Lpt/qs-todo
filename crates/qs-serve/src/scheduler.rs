@@ -120,3 +120,26 @@ fn sleep_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
     }
     true
 }
+
+/// 回收站清理的间隔（ADR-0018：保留 30 天，删掉的是软删任务本身，事件流保留）。
+const TRASH_SWEEP: Duration = Duration::from_secs(3600);
+
+/// 起回收站清理线程：启动先跑一次，之后每小时一次；失败只打日志，不影响 serve。
+pub fn spawn_trash_sweeper(data_dir: PathBuf) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        loop {
+            match Db::open(data_dir.join("qs.db")) {
+                Ok(db) => match qs_store::mutation::purge_expired_trash(&db) {
+                    Ok(0) => {}
+                    Ok(removed) => eprintln!(
+                        "qs-serve: 回收站清理 {removed} 条（保留 {} 天）",
+                        qs_store::mutation::TRASH_KEEP_DAYS
+                    ),
+                    Err(error) => eprintln!("qs-serve: 回收站清理失败（{error}）"),
+                },
+                Err(error) => eprintln!("qs-serve: 回收站清理打不开数据库（{error}）"),
+            }
+            std::thread::sleep(TRASH_SWEEP);
+        }
+    })
+}

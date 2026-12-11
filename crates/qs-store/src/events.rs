@@ -68,6 +68,8 @@ pub fn event_name(op: &str) -> Option<&'static str> {
         "task.reopen" => Some("task.reopened"),
         "task.delete" => Some("task.deleted"),
         "task.restore" => Some("task.restored"),
+        // 回收站里彻底删除（不可恢复，30 天后自动发生）。
+        "task.purge" => Some("task.purged"),
         "task.note" => Some("task.noted"),
         "item.created" => Some("item.created"),
         "item.updated" => Some("item.updated"),

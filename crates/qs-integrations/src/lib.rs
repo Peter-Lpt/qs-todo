@@ -30,7 +30,10 @@ pub use adapters::pif::PifAdapter;
 pub use adapters::wps::WpsAdapter;
 pub use adapters::zentao::ZentaoAdapter;
 pub use adapters::zentao_bugs::ZentaoBugsAdapter;
-pub use config::{Config, Credentials};
+pub use config::{
+    Config, Credentials, common_defaults, common_merge_keys, common_schema, hoist_common,
+    merge_common,
+};
 pub use cursor::PageCursor;
 pub use error::{AdapterError, FailureKind, TestOutcome};
 pub use http::{

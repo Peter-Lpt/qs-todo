@@ -9,8 +9,13 @@ pub const EVENTS: &[&str] = &[
     "task.updated",
     "task.completed",
     "task.reopened",
+    // 任务组（ADR-0019）：合成 / 解散。
+    "task.bundled",
+    "task.unbundled",
     "task.deleted",
     "task.restored",
+    // 回收站彻底删除（ADR-0018）：30 天后自动清，也可手动清。
+    "task.purged",
     "task.noted",
     "item.created",
     "item.updated",

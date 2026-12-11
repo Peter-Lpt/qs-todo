@@ -1,0 +1,35 @@
+{
+  "version": "qs.config.v1",
+  "_readme": "复制本文件为 qs.config.json（已在 .gitignore）；写入真实凭据后不要再提交。",
+  "server": {
+    "addr": "127.0.0.1:8787",
+    "token": "",
+    "data_dir": "~/.qs-todo",
+    "poll_interval_seconds": 0
+  },
+  "integrations": {
+    "common": {
+      "_note": "所有源共享的取值；源自己的 config 里同名键优先，留空则用下面这些。",
+      "timeout_ms": 10000,
+      "python": "python3",
+      "pif_script": "",
+      "zentao_bugs_script": "",
+      "wps_cli": "wps365",
+      "wps_resolve_script": ""
+    },
+    "sources": [
+      {
+        "id": "zentao:open-aws",
+        "kind": "zentao",
+        "name": "禅道",
+        "enabled": false,
+        "config": {
+          "base_url": "http://zentao.example.com"
+        },
+        "credential": {
+          "token": ""
+        }
+      }
+    ]
+  }
+}

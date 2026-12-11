@@ -158,6 +158,33 @@ pub fn set_enabled(local: &Db, id: &str, enabled: bool) -> Result<Value> {
     get(local, id)?.ok_or_else(|| not_found(id))
 }
 
+/// 删除集成（设备库）：注册表行 + 游标 + 凭据文件一起清掉，`false` = 本来就不存在。
+///
+/// 已入库的 items/tasks 保留（历史不可变，ADR-0012 规则 5：注册表变更不产 changes/事件）。
+pub fn delete(local: &Db, id: &str, data_dir: &Path) -> Result<bool> {
+    let removed = local
+        .conn()
+        .execute("DELETE FROM sources WHERE id = ?1", [id])?;
+    if removed == 0 {
+        return Ok(false);
+    }
+    local
+        .conn()
+        .execute("DELETE FROM cursors WHERE source_id = ?1", [id])?;
+    // 凭据文件按 id 命名（store_credentials），meta 里只存引用；删不到不算错。
+    // id 来自服务端，只删凭据目录下的普通文件，挡掉 ../ 之类的路径。
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Ok(true);
+    }
+    let path = creds_dir(data_dir).join(format!("{id}.json"));
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StoreError::Io(error)),
+    }
+    Ok(true)
+}
+
 /// 写回集成状态（测连/poll 用；只动 `status` 与 `updated_at`，不产 changes/事件）。
 pub fn set_status(local: &Db, id: &str, status: &Value) -> Result<()> {
     let affected = local.conn().execute(
@@ -224,6 +251,24 @@ pub fn test_connection(local: &Db, id: &str) -> Result<Option<Value>> {
         params![status.to_string(), qs_core::now_ts(), id],
     )?;
     Ok(Some(test))
+}
+
+/// 读回某个源已存的凭据明文（项目配置回写用；调用方负责不落日志）。
+///
+/// 路径规则与 `store_credentials` 一致：`<data_dir>/creds/<id>.json`；不存在返回 `None`。
+pub fn read_credential(data_dir: &Path, id: &str) -> Result<Option<Value>> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Ok(None);
+    }
+    let path = creds_dir(data_dir).join(format!("{id}.json"));
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StoreError::Io(error)),
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|error| internal(&format!("credential file is not valid JSON: {error}")))
 }
 
 /// 是否已经存过凭据（只看引用，不读明文）。
@@ -367,6 +412,15 @@ fn validate_config(schema: &Value, config: &Value) -> Result<()> {
             if properties
                 .get(field)
                 .map(|prop| prop["x-secret"].as_bool().unwrap_or(false))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            // 通用字段（ADR-0020）的值在 `integrations.common`，注册时不要求出现在源配置里；
+            // 真正缺值由 adapter 在 fetch 前用合并后的配置校验。
+            if properties
+                .get(field)
+                .map(|prop| prop["x-common"].as_bool().unwrap_or(false))
                 .unwrap_or(false)
             {
                 continue;

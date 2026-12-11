@@ -45,6 +45,11 @@ const TASK_FIELDS: &[&str] = &[
     // 详情面板与手动排序（task-11）：描述列 + 手动排序位次；默认字段集仍不变。
     "description",
     "sort",
+    // 扩展位（ADR-0008）：来源元数据（如禅道 bug 的 openedDate），需显式 `fields` 请求。
+    "ext",
+    // 回收站（ADR-0018）：软删时间；只在 trash 视图里有值。
+    "deleted_at",
+    "bundle_id",
 ];
 
 const TASK_DEFAULT: &[&str] = &[
@@ -97,6 +102,13 @@ pub const VIEWS: &[ViewSpec] = &[
         stats: &["todo", "done"],
     },
     ViewSpec {
+        name: "trash",
+        default_fields: &["id", "title", "deleted_at", "status", "tags"],
+        fields: TASK_FIELDS,
+        filters: &["status", "priority", "group_id", "tags"],
+        stats: &[],
+    },
+    ViewSpec {
         name: "task/{id}",
         default_fields: TASK_DEFAULT,
         fields: TASK_FIELDS,
@@ -136,6 +148,8 @@ pub const VIEWS: &[ViewSpec] = &[
             "received_at",
             "source_updated_at",
             "group_hint",
+            // 扩展位（ADR-0008）：来源原始元数据，转待办时原样带到任务行。
+            "ext",
         ],
         filters: &["source", "kind", "status", "priority"],
         stats: &[],
@@ -365,6 +379,7 @@ mod tests {
             vec![
                 "today",
                 "tasks",
+                "trash",
                 "task/{id}",
                 "inbox",
                 "executions",
