@@ -145,14 +145,23 @@ fn pif_timestamp(pif: &Value) -> Option<String> {
 /// 单条 PIF → canonical item；编号优先 `pif_no`，退回 `process_inst_id`。
 fn map_pif(pif: &Value) -> Result<CanonicalItem, DroppedItem> {
     let fields = pif.get("fields");
-    let Some(external_id) = opt_str(pif, "pif_no").or_else(|| opt_str(pif, "process_inst_id"))
-    else {
+    let raw_title = opt_str(pif, "title").or_else(|| field_text(fields, &["标题", "CASENAME"]));
+    let pif_no = opt_str(pif, "pif_no");
+    // CLI 详情缺 PIFNO 时用「标题前 20 字」兜底（如 `(协同)PIF202601230042-[`）：
+    // 编号只认 `PIF<数字>`，坏值从标题里取，避免同一单被当成新条目再建一条待办。
+    let external_id = pif_no
+        .as_deref()
+        .and_then(pif_number)
+        .or_else(|| raw_title.as_deref().and_then(pif_number))
+        .or(pif_no)
+        .or_else(|| opt_str(pif, "process_inst_id"));
+    let Some(external_id) = external_id else {
         return Err(drop_item("?", "pif_no"));
     };
-    let Some(title) = opt_str(pif, "title").or_else(|| field_text(fields, &["标题", "CASENAME"]))
-    else {
+    let Some(raw_title) = raw_title else {
         return Err(drop_item(external_id, "title"));
     };
+    let title = clean_pif_title(&raw_title);
     let mut item = CanonicalItem::new(external_id.clone(), "pif", title);
     item.url = opt_str(pif, "form_open_url");
     item.status = field_text(fields, &["案件状态", "PIFSTATUS"]).or_else(|| opt_str(pif, "state"));
@@ -177,6 +186,70 @@ fn map_pif(pif: &Value) -> Result<CanonicalItem, DroppedItem> {
     });
     item.raw = pif.clone();
     Ok(item)
+}
+
+/// 从文本里找 `PIF<至少 6 位数字>`（CLI 兜底值、标题里都可能出现）。
+fn pif_number(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len().saturating_sub(2) {
+        if !bytes[index..].starts_with(b"PIF") {
+            continue;
+        }
+        let digits: String = text[index + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.len() >= 6 {
+            return Some(format!("PIF{digits}"));
+        }
+    }
+    None
+}
+
+/// 标题去掉来源前缀：`(协同)PIF202601230042-[2026-01-23]-正文` → `正文`。
+/// 编号已在 `#PIF…` 徽标里、日期已在 `due_at` 里，标题只留人能读的部分。
+fn clean_pif_title(title: &str) -> String {
+    let mut text = title.trim();
+    for prefix in ["(协同)", "（协同）"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim_start();
+            break;
+        }
+    }
+    if let Some(rest) = strip_pif_prefix(text) {
+        text = rest;
+    }
+    if text.is_empty() {
+        title.trim().to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// 只处理紧贴标题开头的 `PIF…` 前缀；紧随的 `[YYYY-MM-DD]` 段也一起去掉。
+fn strip_pif_prefix(text: &str) -> Option<&str> {
+    if !text.starts_with("PIF") {
+        return None;
+    }
+    let digits = text[3..].chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits < 6 {
+        return None;
+    }
+    let mut rest = &text[3 + digits..];
+    rest = rest.trim_start_matches(['-', '—', '–']).trim_start();
+    if let Some(stripped) = rest.strip_prefix('[')
+        && let Some(end) = stripped.find(']')
+        && is_date(&stripped[..end])
+    {
+        rest = stripped[end + 1..]
+            .trim_start_matches(['-', '—', '–'])
+            .trim_start();
+    }
+    Some(rest)
+}
+
+fn is_date(text: &str) -> bool {
+    text.len() == 10 && text.chars().all(|c| c.is_ascii_digit() || c == '-')
 }
 
 #[cfg(test)]
@@ -231,6 +304,30 @@ mod tests {
         assert_eq!(item.title, "登录页偶发白屏");
         assert!(item.actor.is_none());
         assert!(item.due_at.is_none());
+    }
+
+    #[test]
+    fn recovers_truncated_pif_no_and_strips_title_prefix() {
+        // CLI 详情缺 PIFNO 时的兜底值 = 标题前 20 字（见 aws.py pifdetail.render）。
+        let mut pif = sample();
+        pif["pif_no"] = json!("(协同)PIF202601230042-[");
+        pif["title"] = json!("(协同)PIF202601230042-[2026-01-23]-页面样式不生效-示例客户");
+        let item = map_pif(&pif).expect("item");
+        assert_eq!(item.external_id, "PIF202601230042");
+        assert_eq!(
+            item.title, "页面样式不生效-示例客户",
+            "编号在 #PIF 徽标里，标题只留正文"
+        );
+    }
+
+    #[test]
+    fn keeps_plain_title_and_non_pif_number() {
+        let mut pif = sample();
+        pif["pif_no"] = json!("1.234.567");
+        pif["title"] = json!("登录页偶发白屏");
+        let item = map_pif(&pif).expect("item");
+        assert_eq!(item.external_id, "1.234.567");
+        assert_eq!(item.title, "登录页偶发白屏");
     }
 
     #[test]

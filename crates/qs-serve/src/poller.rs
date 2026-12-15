@@ -8,7 +8,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use qs_core::{ErrorCode, QsError};
-use qs_integrations::{AdapterError, Config, Credentials, FailureKind, PollBatch, TestOutcome};
+use qs_integrations::{
+    AdapterError, Config, Credentials, FailureKind, Plugin, PollBatch, TestOutcome,
+};
 use qs_store::ingest as store_ingest;
 use qs_store::reconcile;
 use qs_store::settings as store_settings;
@@ -102,28 +104,40 @@ pub fn poll_source(shared: &Shared, id: &str) -> Result<Value, PollError> {
             return Err(PollError::Adapter(error));
         }
     };
-    // canonical 外部状态由 manifest.status_map 统一映射（适配器只吐原始 status）。
-    // 可执行插件在 command_plugin 里已映射；内置 REST 适配器在这里补齐，避免两套口径。
-    for item in &mut batch.items {
-        if item.state.is_none() {
-            item.state = Some(
-                plugin
-                    .manifest
-                    .external_state(item.status.as_deref())
-                    .to_owned(),
-            );
+    // 列表只返回「当前待办」时，外部一关闭条目就从列表消失，`poll` 永远看不到。
+    // 已建链但本轮没出现的未完成任务按 id 回查一次（网络调用不持锁）。
+    let missing = {
+        let state = lock(shared)?;
+        match state.db.as_ref() {
+            Some(db) => open_linked_ids(db, id).map_err(PollError::Store)?,
+            None => Vec::new(),
+        }
+    };
+    let mut refresh_error = None;
+    let missing = missing_ids(missing, &batch);
+    if !missing.is_empty() {
+        match plugin.refresh(&config, credentials.as_ref(), &missing) {
+            Ok(items) => batch.items.extend(items),
+            Err(error) => refresh_error = Some(error.to_string()),
         }
     }
+    // canonical 外部状态由 manifest.status_map 统一映射（适配器只吐原始 status）。
+    // 可执行插件在 command_plugin 里已映射；内置 REST 适配器在这里补齐，避免两套口径。
+    map_states(plugin, &mut batch);
     let state = lock(shared)?;
     let policy = reconcile::Policy::from_config(&config);
-    land(
+    let mut result = land(
         state.db.as_ref(),
         local_db(&state)?,
         id,
         batch,
         &policy,
         &config,
-    )
+    )?;
+    if let Some(error) = refresh_error {
+        result["refresh_error"] = json!(error);
+    }
+    Ok(result)
 }
 
 /// 测连一个源：配置错误也按 `qs.source_test.v1` 结构化返回。
@@ -229,8 +243,24 @@ pub fn poll_once(db: &Db, local: &Db, data_dir: &Path, id: &str) -> Result<Value
             return Err(PollError::Adapter(error));
         }
     };
+    let mut batch = batch;
+    // 后台轮询与手动 poll 同口径：列表没返回的已建链任务要按 id 回查，
+    // 否则外部关闭后本地待办永远等不到写回（此前的漏网场景）。
+    let mut refresh_error = None;
+    let missing = missing_ids(open_linked_ids(db, id).map_err(PollError::Store)?, &batch);
+    if !missing.is_empty() {
+        match plugin.refresh(&config, credentials.as_ref(), &missing) {
+            Ok(items) => batch.items.extend(items),
+            Err(error) => refresh_error = Some(error.to_string()),
+        }
+    }
+    map_states(plugin, &mut batch);
     let policy = reconcile::Policy::from_config(&config);
-    land(Some(db), local, id, batch, &policy, &config)
+    let mut result = land(Some(db), local, id, batch, &policy, &config)?;
+    if let Some(error) = refresh_error {
+        result["refresh_error"] = json!(error);
+    }
+    Ok(result)
 }
 
 /// 后台轮询一轮：enabled、有插件、且已有 cursor 的源（ADR-0016 可选能力）。
@@ -397,6 +427,48 @@ fn land(
     }))
 }
 
+/// 已建链、本地还没完成的 external_id（这些条目可能已从源的列表里消失）。
+fn open_linked_ids(db: &Db, source_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut statement = db.conn().prepare(
+        "SELECT l.external_id FROM external_links l
+           JOIN tasks t ON t.id = l.task_id
+          WHERE l.source_id = ?1 AND l.deleted_at IS NULL AND l.unlinked_at IS NULL
+            AND t.deleted_at IS NULL AND t.status <> 'done'",
+    )?;
+    let rows = statement.query_map([source_id], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// 本轮列表没返回的 id（保持原顺序、去重）。
+fn missing_ids(open: Vec<String>, batch: &PollBatch) -> Vec<String> {
+    let mut missing = Vec::new();
+    for external_id in open {
+        if !batch
+            .items
+            .iter()
+            .any(|item| item.external_id == external_id)
+            && !missing.contains(&external_id)
+        {
+            missing.push(external_id);
+        }
+    }
+    missing
+}
+
+/// 插件只吐原始 status，canonical 外部状态统一在这里按 `manifest.status_map` 映射。
+fn map_states(plugin: &Plugin, batch: &mut PollBatch) {
+    for item in &mut batch.items {
+        if item.state.is_none() {
+            item.state = Some(
+                plugin
+                    .manifest
+                    .external_state(item.status.as_deref())
+                    .to_owned(),
+            );
+        }
+    }
+}
+
 /// 失败状态：`state` 用 ADR-0012 口径，`error.code` 用 ADR-0011 更细的错误码。
 fn failure_status(error: &AdapterError, previous: &Value) -> Value {
     let now = qs_core::now_ts();
@@ -464,3 +536,66 @@ fn adapter_error_to_qs(error: AdapterError) -> QsError {
 
 #[allow(dead_code)]
 fn unused(_: &Credentials) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qs_integrations::CanonicalItem;
+    use qs_store::migrate::migrate_qs;
+    use qs_store::mutation::Mutations;
+
+    fn item(external_id: &str) -> CanonicalItem {
+        CanonicalItem::new(external_id, "bug", "标题")
+    }
+
+    #[test]
+    fn missing_ids_returns_only_links_absent_from_batch() {
+        let batch = PollBatch {
+            items: vec![item("73398")],
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_ids(
+                vec!["73398".to_owned(), "73462".to_owned(), "73462".to_owned()],
+                &batch
+            ),
+            vec!["73462".to_owned()],
+            "在批次里的不重复回查；重复 id 只回查一次"
+        );
+    }
+
+    #[test]
+    fn open_linked_ids_skips_completed_tasks() {
+        let db = Db::open_in_memory().expect("db");
+        migrate_qs(&db).expect("migrate");
+        let mutations = Mutations::new(&db, "test");
+        for (id, external) in [("t1", "e1"), ("t2", "e2")] {
+            mutations
+                .apply(
+                    &format!("m-create-{id}"),
+                    &[json!({
+                        "op": "task.create",
+                        "id": id,
+                        "title": "外部 Bug",
+                        "source_id": "zentao_bugs:mine",
+                        "external_id": external,
+                    })],
+                    false,
+                )
+                .expect("create");
+        }
+        mutations
+            .apply(
+                "m-done",
+                &[json!({"op": "task.complete", "id": "t2"})],
+                false,
+            )
+            .expect("complete");
+
+        assert_eq!(
+            open_linked_ids(&db, "zentao_bugs:mine").expect("ids"),
+            vec!["e1".to_owned()],
+            "已完成的任务不再按 id 回查"
+        );
+    }
+}

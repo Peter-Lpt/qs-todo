@@ -381,6 +381,89 @@ impl Adapter for ZentaoMyBugsAdapter {
         batch.next_cursor = Some(cursor.encode());
         Ok(batch)
     }
+
+    /// 按 bugID 回查详情：列表只返回「当前指派给我」的条目，已解决/已关闭的 Bug
+    /// 会从列表消失，本地待办就永远等不到写回。详情接口 `&t=json` 的 data 里是完整 Bug。
+    fn refresh(
+        &self,
+        config: &Config,
+        credential: Option<&Credentials>,
+        external_ids: &[String],
+    ) -> Result<Vec<CanonicalItem>, AdapterError> {
+        if external_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        schema::validate_config(&Self::schema(), config)?;
+        let session = self.login(config, credential)?;
+        let timeout = Self::timeout(config)?;
+        let transport = transport(&self.transport)?;
+        let cookie_header = format!("zentaosid={}", session.cookie);
+        let browser = browser_headers(&session.base);
+        let mut items = Vec::with_capacity(external_ids.len());
+        let mut failed = 0usize;
+        for external_id in external_ids {
+            let url = format!(
+                "{}/index.php?m=bug&f=view&bugID={}&t=json",
+                session.base,
+                encode_component(external_id)
+            );
+            let mut headers: Vec<(&str, &str)> = browser
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            headers.push(("Cookie", cookie_header.as_str()));
+            let Ok(response) = transport.get(
+                &HttpRequest {
+                    url: &url,
+                    headers: &headers,
+                },
+                timeout,
+            ) else {
+                failed += 1;
+                continue;
+            };
+            if !response.is_success() {
+                failed += 1;
+                continue;
+            }
+            let Ok(bug) = parse_bug_detail(&response.body) else {
+                failed += 1;
+                continue;
+            };
+            match map_bug(&bug, Some(&session.base)) {
+                Ok(item) if check_item(&item).is_ok() => items.push(item),
+                _ => failed += 1,
+            }
+        }
+        // 单条失败不拖垮整轮（详情可能刚好被删/无权限）；全失败才报可重试。
+        if failed == external_ids.len() {
+            return Err(AdapterError::retryable(format!(
+                "禅道详情回查失败（{failed}/{}）",
+                external_ids.len()
+            )));
+        }
+        Ok(items)
+    }
+}
+
+/// 详情页 `&t=json`：`{"status":"success","data":"<再包一层 JSON 的字符串>"}`。
+fn parse_bug_detail(body: &str) -> Result<Value, AdapterError> {
+    let envelope: Value = serde_json::from_str(body)
+        .map_err(|error| AdapterError::config(format!("禅道详情不是合法 JSON：{error}")))?;
+    if envelope.get("status").and_then(Value::as_str) != Some("success") {
+        return Err(AdapterError::config("禅道详情返回非 success"));
+    }
+    let data = match envelope.get("data") {
+        Some(Value::String(text)) => serde_json::from_str(text).map_err(|error| {
+            AdapterError::config(format!("禅道详情 data 不是合法 JSON：{error}"))
+        })?,
+        Some(value) if value.is_object() => value.clone(),
+        _ => return Err(AdapterError::config("禅道详情缺少 data")),
+    };
+    data.get("bug")
+        .filter(|bug| bug.is_object())
+        .cloned()
+        .ok_or_else(|| AdapterError::config("禅道详情缺少 bug"))
 }
 
 /// Bug 的源更新时间：`lastEditedDate` → `assignedDate` → `openedDate`。
@@ -651,6 +734,27 @@ mod tests {
         let pairs = parse_module_pairs(html);
         assert_eq!(pairs.len(), 2);
         assert_eq!(pairs[0], ("1203".to_owned(), "支付模块".to_owned()));
+    }
+
+    #[test]
+    fn parses_detail_envelope_and_maps_closed_bug() {
+        let bug = sample();
+        let envelope = json!({
+            "status": "success",
+            "data": json!({ "bug": bug }).to_string(),
+        });
+        let parsed = parse_bug_detail(&envelope.to_string()).expect("detail");
+        assert_eq!(parsed["id"], json!(73383));
+        let item = map_bug(&parsed, None).expect("item");
+        assert_eq!(item.external_id, "73383");
+        assert_eq!(item.status.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn rejects_detail_without_bug() {
+        let envelope = json!({ "status": "success", "data": "{}" });
+        let error = parse_bug_detail(&envelope.to_string()).expect_err("no bug");
+        assert_eq!(error.kind, crate::error::FailureKind::Config);
     }
 
     #[test]

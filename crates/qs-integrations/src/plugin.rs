@@ -19,7 +19,7 @@ use crate::adapter::Adapter;
 use crate::command_plugin;
 use crate::config::{Config, Credentials};
 use crate::error::{AdapterError, FailureKind, TestOutcome};
-use crate::item::PollBatch;
+use crate::item::{CanonicalItem, PollBatch};
 use crate::schema;
 use crate::ts::now_ts;
 
@@ -510,6 +510,22 @@ impl Plugin {
                 cursor,
             ),
             _ => Err(AdapterError::config("插件没有可执行实现")),
+        }
+    }
+
+    /// 按外部 id 回查最新状态（只有内置 adapter 支持；可执行插件没有该能力）。
+    pub fn refresh(
+        &self,
+        config: &Config,
+        credential: Option<&Credentials>,
+        external_ids: &[String],
+    ) -> Result<Vec<CanonicalItem>, AdapterError> {
+        match &self.native {
+            Some(adapter) => adapter.refresh(config, credential, external_ids),
+            None => Err(AdapterError {
+                kind: FailureKind::NotImplemented,
+                message: "可执行插件不支持按 id 回查".to_owned(),
+            }),
         }
     }
 }

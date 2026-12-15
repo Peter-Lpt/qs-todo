@@ -33,3 +33,19 @@
 
 - 外部关闭不会静默覆盖用户操作；规则可按源配置；重复拉取安全。
 - `done_source` 区分 `user|sync`，报表/审计可区分「谁完成的」。
+
+## 补充（2026-12-15）：列表会丢条目，按 id 回查
+
+- **事实**：禅道「我的 Bug / 指派给我」只列当前待办；Bug 一旦解决/关闭就从列表消失，
+  `poll` 再也拿不到它，对账没有输入，本地待办一直挂着（实测 73462 / 73418 已关闭仍 todo）。
+- **决策**：`Adapter` 增加可选能力 `refresh(config, credential, external_ids)`：按外部 id
+  精确回查（禅道详情页 `m=bug&f=view&bugID=…&t=json`）。poll 完成后，对「已建链、本地未完成、
+  本轮批次里没有」的 id 回查一次并把结果并入本批，再走同一套状态映射与对账。
+  不支持的插件返回 `not_implemented`；回查失败不阻断 poll，响应里带 `refresh_error`。
+- **不猜**：回查只补状态，不把「从列表消失」当成「已关闭」；查不到就本轮跳过、下轮再试。
+- **后台轮询同口径**：`poll_once` 与手动 poll 共用状态映射（此前后台路径漏了 `status_map`，
+  入库成 `external_state=other`，对账永远不会触发）。
+- **规则选择**：对「外部状态即真相」的源（禅道 Bug）配 `reconcile_mode=complete` +
+  `reconcile_guard=none`——本地手改/撤回不再阻止「外部已关闭 → 本地完成」。写回仍是
+  `done_source=sync` 的普通 `task.complete`，可撤回、可 undo，不丢备注与截止日。
+

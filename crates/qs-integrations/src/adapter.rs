@@ -14,8 +14,8 @@ use crate::adapters::wps::WpsAdapter;
 use crate::adapters::zentao::ZentaoAdapter;
 use crate::adapters::zentao_mybugs::ZentaoMyBugsAdapter;
 use crate::config::{Config, Credentials};
-use crate::error::{AdapterError, TestOutcome};
-use crate::item::PollBatch;
+use crate::error::{AdapterError, FailureKind, TestOutcome};
+use crate::item::{CanonicalItem, PollBatch};
 use crate::plugin::{Catalog, Manifest, Plugin, normalize_id};
 use crate::schema;
 
@@ -39,6 +39,23 @@ pub trait Adapter: Send + Sync {
         credential: Option<&Credentials>,
         cursor: Option<&str>,
     ) -> Result<PollBatch, AdapterError>;
+
+    /// 按外部 id 回查最新状态（可选能力）。
+    ///
+    /// 有些源只列「当前待办」：外部对象一关闭就从列表里消失，`poll` 永远看不到它，
+    /// 对账也就没机会写回。内核对「已建链但本轮没出现」的未完成任务用这个方法补一次
+    /// 精确回查；不支持时返回 `not_implemented`，调用方降级为「本轮没有这些条目」。
+    fn refresh(
+        &self,
+        _config: &Config,
+        _credential: Option<&Credentials>,
+        _external_ids: &[String],
+    ) -> Result<Vec<CanonicalItem>, AdapterError> {
+        Err(AdapterError {
+            kind: FailureKind::NotImplemented,
+            message: "该插件不支持按 id 回查".to_owned(),
+        })
+    }
 }
 
 /// 内置插件 id（顺序稳定，`/v1/plugins` 与测试都按它排）。

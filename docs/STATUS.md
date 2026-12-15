@@ -41,7 +41,8 @@
   （`manifest.json` + `exec`，stdin JSON → stdout items JSON，超时整组进程杀）。
   GitLab / GitHub 共用 REST 传输层（分页/cursor/ETag 增量/429 退避）。
   外部状态回写：pull 对账 + 状态机（open/closed/deleted）+ 逐源 `mapping`/`manual` guard + 幂等 mutation；
-  外部已解决 → 本地按规则完成，本地手动改过默认不被覆盖（[ADR-0021](adr/0021-datasource-plugin-model.md)、
+  外部已解决 → 本地按规则完成（禅道源配 `complete`）；列表只列待办时按 id 回查已建链的未完成任务，
+  解决/关闭后本地待办自动完成，不回写源侧（[ADR-0021](adr/0021-datasource-plugin-model.md)、
   [ADR-0023](adr/0023-plugin-extension.md)、[ADR-0025](adr/0025-reconcile.md)、
   [ADR-0026](adr/0026-rest-transport.md)）。
 - **agent 接入**：`agent/` 提供 skill、Claude Code hooks、DSH 包装器；`claim / beat / note / done` 只走
