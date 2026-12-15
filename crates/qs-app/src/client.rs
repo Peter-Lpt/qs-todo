@@ -20,7 +20,7 @@ pub struct Snapshot {
     pub stats: Value,
     /// 最近解决的任务（悬浮窗底部「最近解决」用，最多 3 条，按 completed_at 倒序）。
     pub done: Vec<TaskItem>,
-    /// 今日页「已完成」时间线：按 completed_at 倒序的一页（最多 60 条）。
+    /// 今日页「已完成」时间线：按 completed_at 倒序的一页（最多 200 条，服务端单页上限）。
     pub done_history: Vec<TaskItem>,
     /// 已完成总数（`page.total`；用于判断时间线是否被截断）。
     pub done_total: usize,
@@ -324,12 +324,13 @@ impl Snapshot {
         })
     }
 
-    /// 最近解决 + 今日页时间线：`filter.status=done` 取一页，客户端按 `completed_at` 倒序。
-    /// 悬浮窗只用前 3 条；今日页用整页（分天时间线）。旧 serve 不支持该过滤时留空，不影响主快照。
+    /// 最近解决 + 今日页时间线：`filter.status=done` 取一页（服务端上限 200），客户端按
+    /// `completed_at` 倒序。悬浮窗只用前 3 条；今日页用整页（分天时间线）。
+    /// 旧 serve 不支持该过滤时留空，不影响主快照。
     pub fn with_recent_done(mut self, client: &GuiClient) -> Snapshot {
         let fields = TASK_FIELDS.replace(',', "%2C");
         let query =
-            format!("/v1/views/tasks?limit=60&order=updated&filter.status=done&fields={fields}");
+            format!("/v1/views/tasks?limit=200&order=updated&filter.status=done&fields={fields}");
         if let Ok(body) = client.get(&query) {
             let mut rows = tasks_from_body(&body);
             rows.retain(|task| task.status == "done");

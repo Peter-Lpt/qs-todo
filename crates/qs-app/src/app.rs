@@ -816,6 +816,8 @@ pub struct GuiApp {
     done_today_expanded: bool,
     /// 今日页完成时间线：昨天分节是否展开。
     done_yesterday_open: bool,
+    /// 今日页完成时间线：「更早」分节是否展开（默认折叠，展开后按本地日期分组列出）。
+    done_older_open: bool,
     /// 多选批量条：`Some` = 正在输入要追加到整批的标签。
     batch_tags: Option<String>,
     /// 行内标签输入框的上帧矩形：点在这个矩形外就收起（Esc 之外的显式取消）。
@@ -937,6 +939,7 @@ impl GuiApp {
             tag_batch: false,
             done_today_expanded: false,
             done_yesterday_open: false,
+            done_older_open: false,
             batch_tags: None,
             tag_edit_rect: None,
             inbox_seen: None,
@@ -1289,6 +1292,22 @@ impl GuiApp {
                     .iter()
                     .filter(|item| item.status == "done")
                     .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// 今天完成的条数（本地日界）：优先用 90 天看板（带本地时区偏移），
+    /// 看板尚未加载时退回 7 天摘要（UTC 日界，仅首屏兜底）。
+    fn done_today_count(&self) -> u64 {
+        self.board
+            .as_ref()
+            .and_then(|board| board.days.first())
+            .map(|day| day.done)
+            .or_else(|| {
+                self.summary
+                    .as_ref()
+                    .and_then(|summary| summary.days.first())
+                    .map(|day| day.done)
             })
             .unwrap_or(0)
     }
@@ -2027,7 +2046,8 @@ impl GuiApp {
     }
 
     /// 今日页「已完成」时间线（ADR-0028）：今天分节默认前 10 条、可展开；昨天可折叠展开；
-    /// 更早只给一行入口，点击去数据页。完成时间按本地时区显示，不做事件计数。
+    /// 更早默认折叠，展开后按本地日期分组列出（不再只剩一个跳数据页的入口）。
+    /// 完成时间按本地时区显示，不做事件计数。
     fn done_timeline(&mut self, ui: &mut Ui<'_>, done: &[TaskItem], actions: &mut Vec<Action>) {
         if done.is_empty() {
             return;
@@ -2049,7 +2069,7 @@ impl GuiApp {
         }
         let mut toggle_today = false;
         let mut toggle_yesterday = false;
-        let mut open_monitor = false;
+        let mut toggle_older = false;
         ui.container(Style::column().w_fill().pt(16.0).gap(1.0))
             .children(|ui| {
                 ui.container(Style::row().w_fill().h(1.0).bg(theme::line()));
@@ -2070,7 +2090,7 @@ impl GuiApp {
                             hint.push(format!("昨天 {}", yesterday_rows.len()));
                         }
                         if !older_rows.is_empty() {
-                            // 只报已加载条数；被 60 条上限截断时用 `N+` 提示还有更多。
+                            // 只报已加载条数；被 200 条单页上限截断时用 `N+` 提示还有更多。
                             let truncated = self.snapshot.as_ref().is_some_and(|snapshot| {
                                 snapshot.done_total > snapshot.done_history.len()
                             });
@@ -2150,15 +2170,41 @@ impl GuiApp {
                                 short_date(yesterday),
                                 yesterday_rows.len()
                             ),
+                            false,
                         );
                         toggle_yesterday = response.clicked();
                     }
                 }
-                // 更早：只给入口，历史去数据页（不在今日页继续铺开）。
+                // 更早：默认折叠；展开后就地按本地日期分组列全部已加载的完成项。
                 if !older_rows.is_empty() {
-                    let label = format!("更早 · {} 条 · 去数据页", older_rows.len());
-                    let response = done_fold_row(ui, &label);
-                    open_monitor = response.clicked();
+                    let label = format!("更早 · {} 条", older_rows.len());
+                    let response = done_fold_row(ui, &label, self.done_older_open);
+                    if response.clicked() {
+                        toggle_older = true;
+                    }
+                    if self.done_older_open {
+                        for (date, rows) in older_done_groups(&older_rows) {
+                            match date {
+                                Some(date) => {
+                                    done_day_head(
+                                        ui,
+                                        weekday_label(date),
+                                        &iso_date(date),
+                                        rows.len(),
+                                        false,
+                                    );
+                                }
+                                None => {
+                                    ui.text("完成时间未知")
+                                        .text_size(10.5)
+                                        .text_color(theme::text3());
+                                }
+                            }
+                            for item in rows {
+                                done_history_row(ui, item, actions);
+                            }
+                        }
+                    }
                 }
             });
         if toggle_today {
@@ -2167,8 +2213,8 @@ impl GuiApp {
         if toggle_yesterday {
             self.done_yesterday_open = !self.done_yesterday_open;
         }
-        if open_monitor {
-            self.page = Page::Monitor;
+        if toggle_older {
+            self.done_older_open = !self.done_older_open;
         }
     }
 
@@ -3609,8 +3655,9 @@ impl GuiApp {
 
     fn today_rail(&mut self, ui: &mut Ui<'_>) {
         let todo = self.todo_count();
-        let done = self.done_count();
-        let total = todo + done;
+        // 「今日完成度」只看今天完成的量，分母是今天完成 + 当前待办；
+        // 不能用全量已完成任务（历史累计），否则昨天以前完成的会被算进今天。
+        let (done, total) = today_progress(self.done_today_count(), todo);
         let overdue = self
             .snapshot
             .as_ref()
@@ -3644,7 +3691,7 @@ impl GuiApp {
                         .gap(16.0)
                         .items_center()
                         .children(|ui| {
-                            ui_kit::ring(ui, done as u32, total as u32);
+                            ui_kit::ring(ui, done, total);
                             ui.column().gap(1.0).children(|ui| {
                                 ui.row().items_baseline().gap(3.0).children(|ui| {
                                     ui.text(format_args!("{done}"))
@@ -6726,8 +6773,22 @@ fn done_day_head(
     response
 }
 
-/// 折叠入口行（昨天 / 更早）：整行可点，右侧不额外放按钮。
-fn done_fold_row(ui: &mut Ui<'_>, label: &str) -> cpui::Response {
+/// 「更早」分节：按本地完成日期把已排序的行切成连续分组（保持传入顺序）。
+/// 完成时间解析失败的行归到 `None` 组，仍会显示，不会静默丢掉。
+fn older_done_groups<'a>(rows: &[&'a TaskItem]) -> Vec<(Option<Date>, Vec<&'a TaskItem>)> {
+    let mut groups: Vec<(Option<Date>, Vec<&'a TaskItem>)> = Vec::new();
+    for item in rows {
+        let date = done_local_time(item.completed_at.as_deref()).map(|(date, _)| date);
+        match groups.last_mut() {
+            Some((last, bucket)) if *last == date => bucket.push(item),
+            _ => groups.push((date, vec![item])),
+        }
+    }
+    groups
+}
+
+/// 折叠入口行（昨天 / 更早）：整行可点，右侧不额外放按钮；箭头反映当前展开态。
+fn done_fold_row(ui: &mut Ui<'_>, label: &str, expanded: bool) -> cpui::Response {
     let (_, response) = ui
         .row()
         .w_fill()
@@ -6738,9 +6799,13 @@ fn done_fold_row(ui: &mut Ui<'_>, label: &str) -> cpui::Response {
         .rounded(6.0)
         .hover(|style| style.bg(theme::hover()))
         .children_with_response(|ui| {
-            ui.icon(IconName::ChevronRight)
-                .size(12.0)
-                .text_color(theme::text3());
+            ui.icon(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(12.0)
+            .text_color(theme::text3());
             ui.text(label).text_size(11.0).text_color(theme::text2());
         });
     if response.hovered() {
@@ -7008,6 +7073,14 @@ fn date_label(date: Date) -> String {
         date.day(),
         weekday_label(date)
     )
+}
+
+/// 今日完成度 = 今日完成 /（今日完成 + 当前待办）。
+/// 今日完成为 0 时也不能拿历史累计的「已完成」来凑数。
+fn today_progress(done_today: u64, todo: usize) -> (u32, u32) {
+    let done = done_today.min(u64::from(u32::MAX)) as u32;
+    let todo = todo.min(u32::MAX as usize) as u32;
+    (done, done.saturating_add(todo))
 }
 
 fn due_bucket(due_at: Option<&str>, today: Date) -> DueBucket {
@@ -7841,6 +7914,37 @@ mod tests {
         assert!(utc_date.days_until(date).abs() <= 1);
         assert_eq!(done_local_time(None), None);
         assert_eq!(done_local_time(Some("not-a-timestamp")), None);
+    }
+
+    #[test]
+    fn today_progress_uses_today_done_not_lifetime_done() {
+        // 历史累计 26 条已完成、今天 0 条完成、8 条待办：今日完成度必须是 0/8。
+        assert_eq!(today_progress(0, 8), (0, 8));
+        // 今天完成 5 条后，分母是「今天完成 + 当前待办」，不是全量任务数。
+        assert_eq!(today_progress(5, 3), (5, 8));
+        assert_eq!(today_progress(0, 0), (0, 0));
+    }
+
+    #[test]
+    fn older_done_groups_split_by_local_date_and_keep_order() {
+        let mut first = task();
+        first.completed_at = Some("2026-12-11T12:00:00.000Z".to_owned());
+        let mut second = task();
+        second.completed_at = Some("2026-12-11T13:00:00.000Z".to_owned());
+        let mut third = task();
+        third.completed_at = Some("2026-12-10T12:00:00.000Z".to_owned());
+        let mut unknown = task();
+        unknown.completed_at = None;
+
+        let rows = vec![&first, &second, &third, &unknown];
+        let groups = older_done_groups(&rows);
+        assert_eq!(groups.len(), 3, "同一本地日的行合成一组，未知时间单独一组");
+        assert_eq!(groups[0].1.len(), 2);
+        assert_eq!(groups[1].1.len(), 1);
+        assert!(groups[0].0.is_some());
+        assert_ne!(groups[0].0, groups[1].0);
+        assert_eq!(groups[2].0, None);
+        assert_eq!(groups[2].1.len(), 1);
     }
 
     #[test]
