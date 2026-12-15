@@ -15,3 +15,6 @@ mod ui_kit;
 
 pub use app::GuiApp;
 pub use client::{ClientError, GuiClient, Snapshot, TaskItem};
+
+/// 桌面身份（Wayland app_id / Windows AppUserModelID / 托盘）：所有窗口与托盘共用。
+pub const APP_ID: &str = "com.qstodo.app";

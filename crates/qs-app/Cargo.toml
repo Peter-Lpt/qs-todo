@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 libc.workspace = true
 cpui.workspace = true
+cpui-desktop.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 # 只读项目配置（config/qs.config.json 的 server.addr/token）；qs-core 是纯内核，不碰数据库。
@@ -25,30 +26,15 @@ qs-core.workspace = true
 # 只看时间（运行时长/相对时间），不做数据库与业务逻辑。
 time.workspace = true
 
-# macOS 原生集成（Dock 图标 / 菜单栏状态项）：直接连 AppKit，见 src/macos.rs。
-# 只开用到的特性，版本取 registry 里已有的（与 cpui 的 objc2 0.6.x 同代）。
+# macOS 原生集成（Dock 图标）：直接连 AppKit，见 src/macos.rs。
+# 菜单栏托盘已由 cpui-desktop 提供，这里只留 Dock 图标所需的 AppKit 特性。
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", features = [
-    "NSApplication",
-    "NSButton",
-    "NSControl",
-    "NSImage",
-    "NSMenu",
-    "NSMenuItem",
-    "NSResponder",
-    "NSStatusBar",
-    "NSStatusBarButton",
-    "NSStatusItem",
-    "NSView",
-    "objc2-core-foundation",
-] }
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSImage"] }
 objc2-foundation = { version = "0.3.2", features = [
     "NSData",
-    "NSGeometry",
     "NSNotification",
     "NSObject",
-    "NSString",
 ] }
 
 [dev-dependencies]

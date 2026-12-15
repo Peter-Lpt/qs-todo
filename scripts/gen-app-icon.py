@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""生成 qs-todo 的应用图标（Dock / .app）与菜单栏模板图（NSStatusItem），可重复执行、输出确定。
+"""生成 qs-todo 的应用图标（Dock / .app）与菜单栏彩色图标（NSStatusItem），可重复执行、输出确定。
 
-风格源（设计稿，唯一口径，改图先改这两份）：
-  crates/qs-app/assets/icon-src/tray-template.svg   18×18pt 网格：圆角方框 + 勾，1.5pt 描边
-  crates/qs-app/assets/icon-src/app-icon.svg        1024 网格：squircle 蓝底 + 同一条勾
+风格源（设计稿，唯一口径，改图先改这一份）：
+  crates/qs-app/assets/icon-src/app-icon.svg        1024 网格：squircle 蓝底 + 白勾，18pt 勾形网格
 
 本脚本不渲染 SVG（不引入 svg 库），只用 Pillow 按同一组常量重画；产物与设计稿的对应关系如下，
 脚本启动时会逐项校验（改稿漏改常量直接报错退出，避免位图与 SVG 风格漂移）：
 
   常量                    SVG 里的写法                 说明
-  TRAY_CANVAS_PT          viewBox="0 0 18 18"          菜单栏画布 = macos.rs 的 TRAY_ICON_POINTS
+  TRAY_CANVAS_PT          viewBox="0 0 18 18"          勾形所在的 18pt 设计网格
   STROKE_PT               stroke-width="1.5"           全图唯一线宽（@2x 3px）
-  GRAPHIC_PT              frame 外沿 2 → 16            图形占 14×14pt，四周 2pt 留白
-  FRAME_RADIUS_PT         rect rx="3.2"                 方框圆角（中线半径；外角 = rx + 线宽/2）
-  CHECK_PTS               path id="check" d="…"         勾的三个端点，两份 SVG 逐字一致
+  GRAPHIC_PT              frame 外沿 2 → 16            勾形占 14×14pt，四周 2pt 留白
+  CHECK_PTS               path id="check" d="…"         勾的三个端点，与 SVG 逐字一致
   APP_CANVAS / APP_MARGIN 宽高 1024 / 内容方 100..924     Apple 图标网格（四边各留 100）
   APP_SQUIRCLE_N          squircle path 的采样公式       |x|^4.5+|y|^4.5=1，实测拟合系统图标
   BLUE_TOP / BLUE_BOTTOM  linearGradient 两端的 stop    品牌蓝，左上 → 右下
@@ -23,7 +21,7 @@
 产物（提交进 git，构建不依赖 python）：
   crates/qs-app/assets/app-icon.png            1024×1024 主图标（Dock / .app / icns 512@2x）
   crates/qs-app/assets/app-icon-{16..512}.png  各尺寸位图（icns 与 Linux/Windows 图标）
-  crates/qs-app/assets/tray-icon.png           36×36 纯黑 + alpha 模板图（18pt @2x，菜单栏自动反色）
+  crates/qs-app/assets/tray-icon.png           36×36 彩色品牌图（18pt @2x，菜单栏保持品牌色）
 
 用法：python3 scripts/gen-app-icon.py
 依赖：Pillow（macOS 自带 python3 已装）。
@@ -38,12 +36,11 @@ from PIL import Image, ImageDraw, ImageFilter
 ASSETS = Path(__file__).resolve().parent.parent / "crates" / "qs-app" / "assets"
 ICON_SRC = ASSETS / "icon-src"
 
-# ---- 18pt 设计网格（= tray-template.svg）----
-TRAY_CANVAS_PT = 18.0  # 菜单栏画布（pt）
+# ---- 18pt 设计网格（勾形坐标，对应 app-icon.svg 的 glyph 映射）----
+TRAY_CANVAS_PT = 18.0  # 菜单栏图标画布（pt，勾形设计网格）
 TRAY_PX = 36  # @2x 导出尺寸
-STROKE_PT = 1.5  # 唯一线宽：方框和勾一样粗
+STROKE_PT = 1.5  # 唯一线宽
 GRAPHIC_PT = 14.0  # 图形外沿占 14×14pt，四周留白 2pt
-FRAME_RADIUS_PT = 3.2  # 方框圆角的中线半径
 # 勾的三个端点（18pt 网格，含圆头端点）
 CHECK_PTS = ((5.5, 8.9), (8.05, 11.45), (12.55, 6.55))
 
@@ -59,49 +56,22 @@ WHITE = (255, 255, 255)
 
 
 def _grid_check() -> None:
-    """校验常量与两份 SVG 设计稿一致：改稿漏改常量时直接失败，而不是悄悄产出走样的位图。"""
-    tray_svg = (ICON_SRC / "tray-template.svg").read_text()
+    """校验常量与设计稿 app-icon.svg 一致：改稿漏改常量时直接失败，而不是悄悄产出走样的位图。"""
     app_svg = (ICON_SRC / "app-icon.svg").read_text()
 
-    # 勾形：两份 SVG 的 d 必须逐字相同（同一套风格），数值必须等于 CHECK_PTS（脚本口径）。
-    d_values = []
-    for name, text in (("tray-template.svg", tray_svg), ("app-icon.svg", app_svg)):
-        found = re.search(r'id="check"\s+d="([^"]+)"', text)
-        if found is None:
-            raise SystemExit(f"error: 找不到 {name} 的 id=\"check\" 勾形")
-        d_values.append(found.group(1).strip())
-    if d_values[0] != d_values[1]:
-        raise SystemExit("error: 两份 SVG 的勾形 d 不一致：菜单栏与 Dock 图标必须共用同一条勾")
-    points = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", d_values[0])]
+    found = re.search(r'id="check"\s+d="([^"]+)"', app_svg)
+    if found is None:
+        raise SystemExit("error: 找不到 app-icon.svg 的 id=\"check\" 勾形")
+    points = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", found.group(1).strip())]
     if len(points) % 2:
-        raise SystemExit(f"error: 勾形 d 坐标个数为奇数：{d_values[0]}")
+        raise SystemExit(f"error: 勾形 d 坐标个数为奇数：{found.group(1)}")
     for got, want in zip(zip(points[0::2], points[1::2]), CHECK_PTS):
         if abs(got[0] - want[0]) > 1e-9 or abs(got[1] - want[1]) > 1e-9:
             raise SystemExit(f"error: 勾形 {got} 与 CHECK_PTS {want} 不一致：改图请同步脚本常量")
 
-    stroke = float(re.search(r'stroke-width="([\d.]+)"', tray_svg).group(1))
+    stroke = float(re.search(r'stroke-width="([\d.]+)"', app_svg).group(1))
     if stroke != STROKE_PT:
-        raise SystemExit(f"error: tray-template.svg 线宽 {stroke} != STROKE_PT {STROKE_PT}")
-
-    frame = re.search(
-        r'id="frame" x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="([\d.]+)"',
-        tray_svg,
-    )
-    if frame is None:
-        raise SystemExit("error: 找不到 tray-template.svg 的 id=\"frame\" 方框")
-    rect = dict(zip(("x", "y", "width", "height", "rx"), map(float, frame.groups())))
-
-    inset = (TRAY_CANVAS_PT - GRAPHIC_PT) / 2
-    want = {
-        "x": inset + STROKE_PT / 2,
-        "y": inset + STROKE_PT / 2,
-        "width": GRAPHIC_PT - STROKE_PT,
-        "height": GRAPHIC_PT - STROKE_PT,
-        "rx": FRAME_RADIUS_PT,
-    }
-    for key in want:
-        if abs(rect[key] - want[key]) > 1e-9:
-            raise SystemExit(f"error: tray-template.svg frame.{key}={rect[key]} != {want[key]}")
+        raise SystemExit(f"error: app-icon.svg 线宽 {stroke} != STROKE_PT {STROKE_PT}")
 
     # 内容方：app-icon.svg 的 squircle 外接框应正好是 APP_MARGIN..APP_CANVAS-APP_MARGIN。
     squircle = re.search(r'id="squircle-clip".*?<path d="([^"]+)"', app_svg, re.S)
@@ -216,44 +186,24 @@ def draw_app_icon(target_px: int) -> Image.Image:
 
 
 def draw_tray_icon() -> Image.Image:
-    """36×36 纯黑 + alpha 模板图：菜单栏按明暗主题自动反色（macos.rs 里 setTemplate(true)）。"""
-    ss = 8  # 36×8 = 288px 超采样；1pt = 16px
-    size = TRAY_PX * ss
-    dpi = size / TRAY_CANVAS_PT
-
-    alpha = Image.new("L", (size, size), 0)
-    inset = (TRAY_CANVAS_PT - GRAPHIC_PT) / 2
-    # 外沿 2..16pt；Pillow 的描边向内收，radius 传外角（= 中线圆角 + 半个线宽）正好等价于居中描边。
-    # Pillow 的 xy 两端都算像素中心（含端点），所以右/下边减 1px，图形才是精确的 14pt（28px @2x）。
-    x0 = inset * dpi
-    x1 = (inset + GRAPHIC_PT) * dpi - 1
-    ImageDraw.Draw(alpha).rounded_rectangle(
-        [x0, x0, x1, x1],
-        radius=(FRAME_RADIUS_PT + STROKE_PT / 2) * dpi,
-        outline=255,
-        width=round(STROKE_PT * dpi),
-    )
-    pts, width = _glyph_px(size, inset * dpi)
-    _stroke_check(alpha, pts, width, 255)
-
-    # BOX 面积平均：模板图只有 alpha，用 LANCZOS 会在勾和方框外留下 1~3px 的浅灰残影。
-    alpha = alpha.resize((TRAY_PX, TRAY_PX), Image.Resampling.BOX)
-    icon = Image.new("RGBA", (TRAY_PX, TRAY_PX), (0, 0, 0, 0))
-    icon.putalpha(alpha)  # RGB 恒为 0：模板图只靠 alpha 成形
-    return icon
+    """36×36 彩色品牌图：与 Dock 同款蓝底白勾（18pt @2x），菜单栏保持品牌色。"""
+    return draw_app_icon(TRAY_PX)
 
 
 def _verify() -> None:
-    """产物体检：尺寸、四角透明、中心不透明、模板图只有黑色 + alpha。"""
+    """产物体检：尺寸、四角透明、中心不透明、菜单栏图标确实是彩色品牌图。"""
     tray = Image.open(ASSETS / "tray-icon.png").convert("RGBA")
     assert tray.size == (TRAY_PX, TRAY_PX), f"tray-icon.png 尺寸 {tray.size}"
-    assert tray.getchannel("R").getextrema() == (0, 0), "tray-icon.png 含非黑色像素"
-    assert tray.getchannel("G").getextrema() == (0, 0), "tray-icon.png 含非黑色像素"
-    assert tray.getchannel("B").getextrema() == (0, 0), "tray-icon.png 含非黑色像素"
     tray_alpha = tray.getchannel("A")
     assert tray_alpha.getextrema()[1] == 255, "tray-icon.png 没有不透明区域（图形未画出）"
     for corner in ((0, 0), (TRAY_PX - 1, 0), (0, TRAY_PX - 1), (TRAY_PX - 1, TRAY_PX - 1)):
         assert tray_alpha.getpixel(corner) == 0, f"tray-icon.png 角 {corner} 不透明（有背景）"
+    colored = sum(
+        1
+        for r, g, b, a in tray.getdata()
+        if a > 0 and (abs(r - g) > 6 or abs(g - b) > 6 or abs(r - b) > 6)
+    )
+    assert colored > 0, "tray-icon.png 是单色图（菜单栏需要彩色品牌图）"
 
     for target in (APP_CANVAS,) + APP_SIZES:
         path = ASSETS / ("app-icon.png" if target == APP_CANVAS else f"app-icon-{target}.png")

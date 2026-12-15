@@ -205,6 +205,7 @@ pub enum FloatAction {
 /// `Options`：无边框 + 透明 + 置顶 + 不抢焦点 + 原生可拖拽改大小。
 pub fn options() -> Options {
     Options::new("qs-todo · 今日")
+        .app_id(crate::APP_ID)
         .size(DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         .min_size(MIN_SIZE.0, MIN_SIZE.1)
         .max_size(MAX_SIZE.0, MAX_SIZE.1)
@@ -545,13 +546,7 @@ fn capture_row(ui: &mut Ui<'_>, state: &mut FloatState) -> Option<FloatAction> {
 
 /// 横向发丝线：`inset` 是左右留白，和内容对齐。
 fn hairline(ui: &mut Ui<'_>, inset: f32) {
-    let line = theme::line();
-    ui.row().w_fill().px(inset).children(|ui| {
-        ui.canvas(Sizing::FILL, 1.0).paint(|p| {
-            let (w, _) = p.size();
-            p.rect(Rect::new(0.0, 0.0, w, 1.0), line);
-        });
-    });
+    ui.row().w_fill().px(inset).children(|ui| ui.separator());
 }
 
 /// 分组标题：`标签名 N`（无标签的组显示「未分类」），左对齐，右侧不再挂悬空短线。

@@ -4,7 +4,7 @@
 //! 用户动作以 [`ChainIntent`] 返回给 `app.rs`，由后台线程调 qs-serve 并刷新。
 //! 契约真源：`contracts/v1/{triggers,logs,triage,dispatches}.json`（task-2 已落地）。
 
-use cpui::{Align, Color, IconName, Rect, Sizing, Style, Ui};
+use cpui::{Align, Color, IconName, Rect, Style, Ui};
 use serde_json::{Value, json};
 
 use crate::app::{clock, kpi_card, page_head, short_id};
@@ -1031,10 +1031,7 @@ pub fn logs_page(ui: &mut Ui<'_>, state: &mut TriggerState) -> Vec<ChainIntent> 
                                 state.selected_log = Some(id);
                             }
                         });
-                        ui.canvas(1.0, Sizing::FILL).paint(|painter| {
-                            let (_, height) = painter.size();
-                            painter.rect(Rect::new(0.0, 0.0, 1.0, height), theme::line());
-                        });
+                        ui.vertical_separator();
                         ui.column().w(300.0).children(|ui| {
                             ui_kit::card_head(ui, "日志详情");
                             if let Some(log) = state

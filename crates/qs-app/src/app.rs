@@ -881,8 +881,12 @@ pub struct GuiApp {
     float_shown: bool,
     /// 最近一次删除的任务（撤销条用；一次只留一条，新删除覆盖）。
     undo_delete: Option<UndoDelete>,
-    /// 菜单栏图标 tooltip 已显示的待办数（变化才调用 AppKit）。
+    /// 菜单栏托盘（cpui-desktop 跨平台实现；首次 update 时创建）。
+    tray: Option<cpui_desktop::Tray>,
+    /// 菜单栏图标 tooltip 已显示的待办数（变化才更新）。
     tray_tooltip: Option<usize>,
+    /// 托盘菜单里「悬浮窗」勾选态上次渲染的值（变化才重设菜单）。
+    tray_float_checked: Option<bool>,
     /// 主窗最后的位置/尺寸（打开悬浮窗时贴着主窗摆）。
     main_position: Option<(f32, f32)>,
     main_size: (f32, f32),
@@ -976,7 +980,9 @@ impl GuiApp {
                     title: "写「用户中心」周报草稿".to_owned(),
                     at: Instant::now(),
                 }),
+            tray: None,
             tray_tooltip: None,
+            tray_float_checked: None,
             main_position: None,
             main_size: (0.0, 0.0),
             chain: TriggerState::default(),
@@ -1157,7 +1163,7 @@ impl GuiApp {
         if self.booted {
             return;
         }
-        // AppKit 只能在主线程碰：Dock 品牌图标 + 菜单栏状态项（幂等）。
+        // AppKit 只能在主线程碰：Dock 品牌图标（幂等）；托盘在 update 里由 cpui-desktop 创建。
         crate::macos::install();
         self.booted = true;
         if self.audit.is_none()
@@ -1379,16 +1385,10 @@ impl GuiApp {
             .bg(theme::bg())
             .children(|ui| {
                 self.titlebar(ui, insets, titlebar_h);
-                ui.canvas(Sizing::FILL, 1.0).paint(|painter| {
-                    let (width, _) = painter.size();
-                    painter.rect(Rect::new(0.0, 0.0, width, 1.0), theme::line());
-                });
+                ui.separator();
                 ui.row().w_fill().h_fill().children(|ui| {
                     self.sidebar(ui);
-                    ui.canvas(1.0, Sizing::FILL).paint(|painter| {
-                        let (_, height) = painter.size();
-                        painter.rect(Rect::new(0.0, 0.0, 1.0, height), theme::line());
-                    });
+                    ui.vertical_separator();
                     ui.column()
                         .w_fill()
                         .h_fill()
@@ -1489,10 +1489,7 @@ impl GuiApp {
             .px(2.0)
             .gap(2.0)
             .children(|ui| {
-                ui.canvas(Sizing::FILL, 1.0).paint(|painter| {
-                    let (width, _) = painter.size();
-                    painter.rect(Rect::new(0.0, 0.0, width, 1.0), theme::line());
-                });
+                ui.separator();
                 let healthy = self.sources.iter().filter(|source| source.enabled).count();
                 let total = self.sources.len();
                 ui.row()
@@ -3423,10 +3420,7 @@ impl GuiApp {
         let mut saves: Vec<(String, Value, Value)> = Vec::new();
         let mut close = false;
 
-        ui.canvas(1.0, Sizing::FILL).paint(|painter| {
-            let (_, height) = painter.size();
-            painter.rect(Rect::new(0.0, 0.0, 1.0, height), theme::line());
-        });
+        ui.vertical_separator();
         // 抽屉跟随页面滚动（页面本身可滚），不再套内层 scroll：内层 h_fill 会被内容高度挤扁。
         ui.column().w(width).h_fill().children(|ui| {
             ui.column()
@@ -3720,10 +3714,7 @@ impl GuiApp {
                     }
                 });
                 ui.column().w_fill().pt(4.0).gap(0.0).children(|ui| {
-                    ui.canvas(Sizing::FILL, 1.0).paint(|painter| {
-                        let (width, _) = painter.size();
-                        painter.rect(Rect::new(0.0, 0.0, width, 1.0), theme::line());
-                    });
+                    ui.separator();
                     ui.row()
                         .w_fill()
                         .h(34.0)
@@ -5781,6 +5772,7 @@ const BRAND_FONT: FontKind = FontKind::Custom(0);
 /// 主窗选项（`main.rs` 启动与重开主窗共用）：整合标题栏 + 品牌字体。
 pub fn main_options() -> cpui::Options {
     let mut options = cpui::Options::new("QS-TODO")
+        .app_id(crate::APP_ID)
         .size(1120, 760)
         .min_size(880, 600)
         .resizable(true)
@@ -5875,6 +5867,7 @@ impl App for GuiApp {
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
+        self.ensure_tray(app);
         if self.worker.is_none() {
             self.worker = Some(spawn_worker(
                 self.base_url.clone(),
@@ -6005,28 +5998,48 @@ impl App for GuiApp {
             }
             app.focus_window(Window::MAIN);
         }
-        // 菜单栏（托盘）动作：AppKit 回调只置标志位，这里在主线程分发。
-        let tray = crate::macos::take_actions();
-        if tray.open_main {
-            if !app.windows().contains(&Window::MAIN) {
-                app.open_window(Window::MAIN, main_options());
+        // 菜单栏（托盘）动作：cpui-desktop 的 Tray 已通过 Wake 唤醒本帧。
+        let events: Vec<_> = self
+            .tray
+            .as_ref()
+            .map(|tray| tray.events().collect())
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                cpui_desktop::TrayEvent::Menu(id) if id == "open-main" => {
+                    if !app.windows().contains(&Window::MAIN) {
+                        app.open_window(Window::MAIN, main_options());
+                    }
+                    app.focus_window(Window::MAIN);
+                }
+                cpui_desktop::TrayEvent::Menu(id) if id == "toggle-float" => {
+                    self.settings.float_enabled = !self.settings.float_enabled;
+                    self.save_settings();
+                }
+                cpui_desktop::TrayEvent::Menu(id) if id == "quit" => app.quit(),
+                // 没有菜单的平台上点图标等同「打开主窗」。
+                cpui_desktop::TrayEvent::Clicked => {
+                    if !app.windows().contains(&Window::MAIN) {
+                        app.open_window(Window::MAIN, main_options());
+                    }
+                    app.focus_window(Window::MAIN);
+                }
+                _ => {}
             }
-            app.focus_window(Window::MAIN);
         }
-        if tray.show_float {
-            self.settings.float_enabled = !self.settings.float_enabled;
-            self.save_settings();
-        }
-        if tray.quit || (app.windows().is_empty() && self.audit.is_none()) {
+        if app.windows().is_empty() && self.audit.is_none() {
             app.quit();
         }
         // 菜单栏图标 tooltip：待办数变化才更新。
         let todo = self.todo_count();
         if self.tray_tooltip != Some(todo) {
             self.tray_tooltip = Some(todo);
-            crate::macos::set_tooltip(&format!("qs-todo · {todo} 条待办"));
+            if let Some(tray) = self.tray.as_ref() {
+                tray.set_tooltip(&format!("QS-TODO · {todo} 条待办"));
+            }
         }
         self.sync_float(app);
+        self.sync_tray_menu();
     }
 }
 
@@ -6153,6 +6166,53 @@ impl GuiApp {
         }
     }
 
+    /// 首次 update 时创建菜单栏托盘（cpui-desktop 要求事件循环已运行、在主线程）。
+    fn ensure_tray(&mut self, app: &mut AppControl<'_>) {
+        if self.tray.is_some() || self.audit.is_some() {
+            return;
+        }
+        let Some(icon) = crate::macos::tray_icon() else {
+            return;
+        };
+        match cpui_desktop::Tray::new(crate::APP_ID, &icon) {
+            Ok(tray) => {
+                tray.wake_with(app.waker());
+                tray.set_menu(&self.tray_menu());
+                let todo = self.todo_count();
+                tray.set_tooltip(&format!("QS-TODO · {todo} 条待办"));
+                self.tray_tooltip = Some(todo);
+                self.tray_float_checked = Some(self.settings.float_enabled);
+                self.tray = Some(tray);
+            }
+            Err(error) => eprintln!("qs-app: 菜单栏图标不可用：{error}"),
+        }
+    }
+
+    /// 托盘菜单：悬浮窗用勾选项表示状态，标签与主窗品牌一致。
+    fn tray_menu(&self) -> cpui_desktop::TrayMenu {
+        cpui_desktop::TrayMenu::new()
+            .item(cpui_desktop::TrayItem::new("open-main", "打开主窗"))
+            .item(
+                cpui_desktop::TrayItem::new("toggle-float", "悬浮窗")
+                    .checked(self.settings.float_enabled),
+            )
+            .separator()
+            .item(cpui_desktop::TrayItem::new("quit", "退出 QS-TODO"))
+    }
+
+    /// 悬浮窗状态变化后同步菜单勾选态（设置页/悬浮窗自己关闭都要跟上）。
+    fn sync_tray_menu(&mut self) {
+        let checked = self.settings.float_enabled;
+        if self.tray_float_checked == Some(checked) {
+            return;
+        }
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        tray.set_menu(&self.tray_menu());
+        self.tray_float_checked = Some(checked);
+    }
+
     /// 按偏好开/关悬浮窗（cpui 0.1.4 只有 open/close，没有 hide/show）。
     fn sync_float(&mut self, app: &mut AppControl<'_>) {
         if self.audit.is_some() {
@@ -6214,8 +6274,8 @@ fn spawn_worker(
         let mut last_error: Option<String> = None;
         loop {
             let action = rx_action.recv_timeout(Duration::from_millis(300));
-            // 收到动作就一定有回包或错误要送达；托盘菜单点了也要有人来取标志位。
-            let mut dirty = action.is_ok() || crate::macos::has_pending();
+            // 收到动作就一定有回包或错误要送达。
+            let mut dirty = action.is_ok();
             match action {
                 Ok(Action::AddTask {
                     title,
@@ -7524,10 +7584,7 @@ fn pulse_dot(ui: &mut Ui<'_>) {
 
 /// 竖分隔线（收件箱三栏之间）。
 fn vertical_hairline(ui: &mut Ui<'_>) {
-    ui.canvas(1.0, Sizing::FILL).paint(|painter| {
-        let (_, height) = painter.size();
-        painter.rect(Rect::new(0.0, 0.0, 1.0, height), theme::line());
-    });
+    ui.vertical_separator();
 }
 
 /// 收件箱栏头（设计 `.colhead`，32px 高小号标签）。

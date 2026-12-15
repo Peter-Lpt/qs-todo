@@ -7,8 +7,8 @@
         45° 方向外扩 1.21×半宽）；不是普通圆角矩形（rx=22.5% 在 45° 只有 1.09×）。
   配色：品牌蓝 #0A6CFF → #0053CC 左上到右下斜向渐变 + 顶部柔光；四角镂空（alpha=0），
         方底本身完全不透明（Dock / Launchpad 阴影由系统叠加，图标内不烘投影）。
-  勾形：与 tray-template.svg 的 d 属性逐字一致 —— 两个图标共用同一条 1.5pt 描边勾，
-        在 18pt 设计网格里画好后整体缩放到 824：translate(100,100) scale(824/14) translate(-2,-2)。
+  勾形：在 18pt 设计网格里画好后整体缩放到 824：translate(100,100) scale(824/14) translate(-2,-2)；
+        菜单栏图标复用同一份品牌图（18pt @2x），因此两处共用同一条勾形与配色。
   对应脚本：scripts/gen-app-icon.py 的 APP_* 常量 / CHECK_PTS（改这里必须同步改常量）。
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">

@@ -10,10 +10,7 @@ use crate::theme;
 
 /// 发丝线（设计里 `.row+.row::after` 与卡片内分隔）。
 pub fn hairline(ui: &mut Ui<'_>) {
-    ui.canvas(Sizing::FILL, 1.0).paint(|p| {
-        let (w, _) = p.size();
-        p.rect(Rect::new(0.0, 0.0, w, 1.0), theme::line());
-    });
+    ui.separator();
 }
 
 /// 6px 以内的实心圆点（状态点/优先级点）。
