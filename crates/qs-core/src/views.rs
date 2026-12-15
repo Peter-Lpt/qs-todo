@@ -150,9 +150,21 @@ pub const VIEWS: &[ViewSpec] = &[
             "group_hint",
             // 扩展位（ADR-0008）：来源原始元数据，转待办时原样带到任务行。
             "ext",
+            // 历史模式（`history=1`）：最新一条未删除分诊记录的结果/去向/处理时间。
+            // 默认 `inbox` 不回这些字段（`triaged` 为 false、`triage_*` 为 null）。
+            "triaged",
+            "triage_id",
+            "triage_state",
+            "triage_task_id",
+            "triage_dispatch_id",
+            "triage_reason",
+            "triage_note",
+            "triage_actor",
+            "triage_at",
         ],
         filters: &["source", "kind", "status", "priority"],
-        stats: &[],
+        // 历史模式返回待分诊/已分诊全局计数；默认 inbox 仍返回 `{}`（见 qs-store query）。
+        stats: &["triaged", "untriaged"],
     },
     ViewSpec {
         name: "executions",
@@ -346,6 +358,32 @@ pub const VIEWS: &[ViewSpec] = &[
     },
 ];
 
+/// `inbox` 历史模式（`GET /v1/views/inbox?history=1`）的默认字段：
+/// 在默认字段基础上追加分诊结果/去向/处理时间；默认 `inbox` 的字段集不变。
+pub const INBOX_HISTORY_DEFAULT_FIELDS: &[&str] = &[
+    "id",
+    "rev",
+    "source",
+    "external_id",
+    "kind",
+    "title",
+    "summary",
+    "url",
+    "status",
+    "priority",
+    "received_at",
+    "group_hint",
+    "triaged",
+    "triage_id",
+    "triage_state",
+    "triage_task_id",
+    "triage_dispatch_id",
+    "triage_reason",
+    "triage_note",
+    "triage_actor",
+    "triage_at",
+];
+
 /// 按名字查视图（`task/{id}` 用 `task/{id}` 字面量登记）。
 pub fn view(name: &str) -> Option<&'static ViewSpec> {
     VIEWS.iter().find(|v| v.name == name)
@@ -403,6 +441,20 @@ mod tests {
                     spec.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inbox_history_default_fields_extend_default_set() {
+        let spec = view("inbox").expect("inbox view");
+        for f in INBOX_HISTORY_DEFAULT_FIELDS {
+            assert!(spec.fields.contains(f), "inbox 历史字段 {f} 不在白名单");
+        }
+        for f in spec.default_fields {
+            assert!(
+                INBOX_HISTORY_DEFAULT_FIELDS.contains(f),
+                "历史默认字段必须保留默认字段 {f}"
+            );
         }
     }
 }

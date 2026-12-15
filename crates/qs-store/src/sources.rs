@@ -479,7 +479,16 @@ fn store_credentials(
     let dir = creds_dir(data_dir);
     fs::create_dir_all(&dir).map_err(StoreError::Io)?;
     let path = dir.join(format!("{id}.json"));
-    let body = Value::Object(secrets.clone());
+    // 编辑表单「留空保持不变」：只传了部分凭据字段时，与已保存文件合并而不是整文件覆盖。
+    let mut merged = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for (key, value) in secrets {
+        merged.insert(key.clone(), value.clone());
+    }
+    let body = Value::Object(merged);
     fs::write(&path, body.to_string()).map_err(StoreError::Io)?;
     // 0600：只有当前用户可读（ADR-0012 N2）。
     #[cfg(unix)]

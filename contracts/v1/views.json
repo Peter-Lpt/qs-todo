@@ -1,7 +1,7 @@
 {
   "fixture_version": "1",
   "api": "views",
-  "notes": "③ 查 + ④ 渲。同一投影换编码：json/md/text 的字段集合必须相等（ADR-0004）。任务列表视图支持 order 参数：manual=按 sort,created_at 排（GUI 拖拽后的手动顺序），updated=各视图现状排序（默认，不变）。",
+  "notes": "③ 查 + ④ 渲。同一投影换编码：json/md/text 的字段集合必须相等（ADR-0004）。任务列表视图支持 order 参数：manual=按 sort,created_at 排（GUI 拖拽后的手动顺序），updated=各视图现状排序（默认，不变）。inbox 支持 history=1（ADR-0029）：返回全部未删除消息（待分诊+已分诊），缺省字段追加 triaged/triage_*、按处理时间倒序、stats 给 triaged/untriaged；缺省 inbox 行为不变。",
   "default_field_set": ["id", "rev", "title", "status", "priority", "due_at", "group_id", "updated_at", "executing"],
   "cases": [
     {
@@ -151,6 +151,96 @@
           ],
           "page": {"next_cursor": null, "total": 1},
           "stats": {}
+        }
+      }
+    },
+    {
+      "name": "inbox 默认视图（仅待分诊，行为不变）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/inbox",
+        "query": {"limit": "50"}
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "inbox",
+          "as_of": "$ts",
+          "rev": "$int",
+          "items": [],
+          "page": {"next_cursor": null, "total": 0},
+          "stats": {}
+        }
+      }
+    },
+    {
+      "name": "inbox 历史模式（history=1，带分诊字段与计数）",
+      "kind": "positive",
+      "match": "subset",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/inbox",
+        "query": {
+          "history": "1",
+          "limit": "50",
+          "fields": "id,source,external_id,title,status,triaged,triage_id,triage_state,triage_task_id,triage_at"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "version": "qs.view.v1",
+          "view": "inbox",
+          "as_of": "$ts",
+          "rev": "$int",
+          "items": [],
+          "page": {"next_cursor": null, "total": 0},
+          "stats": {"triaged": 0, "untriaged": 0}
+        }
+      }
+    },
+    {
+      "name": "反例：inbox history 非法取值",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/inbox",
+        "query": {"history": "yes"}
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "invalid_argument",
+            "message": "history must be 0 or 1",
+            "details": {"field": "history", "value": "yes"}
+          }
+        }
+      }
+    },
+    {
+      "name": "反例：history 仅 inbox 支持",
+      "kind": "negative",
+      "match": "exact",
+      "request": {
+        "method": "GET",
+        "path": "/v1/views/tasks",
+        "query": {"history": "1"}
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "version": "qs.error.v1",
+          "error": {
+            "code": "invalid_argument",
+            "message": "history is not supported for view tasks",
+            "details": {"field": "history", "view": "tasks"}
+          }
         }
       }
     },

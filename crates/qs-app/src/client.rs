@@ -385,6 +385,35 @@ pub struct InboxItem {
     pub url: Option<String>,
     /// 扩展位（ADR-0008）：来源原始元数据（如禅道 openedDate）；非对象/缺省为 `{}`。
     pub ext: Value,
+    /// 是否已分诊（历史模式 `history=1` 才有；默认 inbox / 旧 serve 为 false）。
+    pub triaged: bool,
+    /// 最新一条未删除分诊记录 id（未分诊 / 旧 serve 为 None）。
+    pub triage_id: Option<String>,
+    /// 分诊结果/去向：`valid`(转待办) | `invalid`(忽略) | `done`(已完成) | `other`。
+    pub triage_state: Option<String>,
+    /// 转出的待办 id（去向）；仅 `triage_state=valid/done` 时可能有值。
+    pub triage_task_id: Option<String>,
+    /// 转出的派发 id（若有）。
+    pub triage_dispatch_id: Option<String>,
+    /// 分诊原因（not_mine | duplicate | expired | already_done | other）与备注。
+    pub triage_reason: Option<String>,
+    pub triage_note: Option<String>,
+    /// 分诊人：user | agent | rule | trigger。
+    pub triage_actor: Option<String>,
+    /// 处理时间（`triage.created_at`，UTC 毫秒串）；未分诊为 None。
+    pub triage_at: Option<String>,
+}
+
+impl InboxItem {
+    /// 是否已分诊：以服务端 `triaged` 为准，旧 serve 缺该字段时回退看 `triage_state`。
+    pub fn is_triaged(&self) -> bool {
+        self.triaged || self.triage_state.is_some()
+    }
+
+    /// 处理/排序时间：已分诊取 `triage_at`，未分诊回退 `received_at`（与历史模式排序键一致）。
+    pub fn handled_at(&self) -> Option<&str> {
+        self.triage_at.as_deref().or(self.received_at.as_deref())
+    }
 }
 
 /// 收件箱快照。
@@ -393,6 +422,10 @@ pub struct InboxSnapshot {
     pub rev: u64,
     pub total: usize,
     pub items: Vec<InboxItem>,
+    /// 历史模式全局计数（`stats.triaged`）：已分诊条数；默认 inbox / 旧 serve 为 None。
+    pub triaged: Option<usize>,
+    /// 历史模式全局计数（`stats.untriaged`）：待分诊条数；默认 inbox / 旧 serve 为 None。
+    pub untriaged: Option<usize>,
 }
 
 /// 一天的摘要统计（created/done）。
@@ -465,6 +498,17 @@ impl InboxSnapshot {
                             received_at: row["received_at"].as_str().map(str::to_owned),
                             url: row["url"].as_str().map(str::to_owned),
                             ext: parse_ext(row.get("ext")),
+                            triaged: row["triaged"].as_bool().unwrap_or(false),
+                            triage_id: row["triage_id"].as_str().map(str::to_owned),
+                            triage_state: row["triage_state"].as_str().map(str::to_owned),
+                            triage_task_id: row["triage_task_id"].as_str().map(str::to_owned),
+                            triage_dispatch_id: row["triage_dispatch_id"]
+                                .as_str()
+                                .map(str::to_owned),
+                            triage_reason: row["triage_reason"].as_str().map(str::to_owned),
+                            triage_note: row["triage_note"].as_str().map(str::to_owned),
+                            triage_actor: row["triage_actor"].as_str().map(str::to_owned),
+                            triage_at: row["triage_at"].as_str().map(str::to_owned),
                         })
                     })
                     .collect()
@@ -478,6 +522,8 @@ impl InboxSnapshot {
             rev: body["rev"].as_u64().unwrap_or(0),
             total,
             items,
+            triaged: body["stats"]["triaged"].as_u64().map(|n| n as usize),
+            untriaged: body["stats"]["untriaged"].as_u64().map(|n| n as usize),
         })
     }
 }
@@ -1029,6 +1075,19 @@ impl GuiClient {
         InboxSnapshot::from_json(&body)
     }
 
+    /// 收件箱历史（消息页「历史/全部」）：含已分诊与未分诊记录，按处理时间倒序（新→旧）。
+    /// 默认 50 条；`history=1` 时服务端缺省返回扩展字段（`triaged` / `triage_*`）。
+    /// 待分诊角标计数继续用 `inbox()` 的 `total`（历史响应的 `total` 是全部未删除条数）。
+    pub fn inbox_history(&self) -> Result<InboxSnapshot, ClientError> {
+        self.inbox_history_limit(50)
+    }
+
+    /// 指定条数的收件箱历史（limit 1..=200，超出服务端截断）。
+    pub fn inbox_history_limit(&self, limit: u32) -> Result<InboxSnapshot, ClientError> {
+        let body = self.get(&inbox_history_path(limit))?;
+        InboxSnapshot::from_json(&body)
+    }
+
     /// 摘要统计（最近 7 天，右栏「今日概览」与页脚）。
     pub fn summary_stats(&self) -> Result<SummaryStats, ClientError> {
         self.summary_stats_days(7)
@@ -1307,6 +1366,11 @@ impl GuiClient {
     }
 }
 
+/// `inbox` 历史查询路径：limit 夹到 1..=200，带 `history=1`（与现有 `inbox()` 的 50 条默认一致）。
+fn inbox_history_path(limit: u32) -> String {
+    format!("/v1/views/inbox?limit={}&history=1", limit.clamp(1, 200))
+}
+
 /// 组装 `task.add` 参数：空/空白值一律不写，避免把 `""` 当成有效值发给服务端。
 /// `task.reorder` 的 ids：去首尾空白、丢空 id、按首次出现去重，保持传入顺序。
 fn reorder_ids(ids: &[String]) -> Vec<String> {
@@ -1530,6 +1594,80 @@ mod tests {
         );
         assert_eq!(snapshot.items[1].ext, json!({}), "缺省按空对象");
         assert_eq!(snapshot.items[2].ext, json!({}), "非对象按空对象");
+        assert!(!snapshot.items[0].triaged, "旧 serve 缺 triaged 按 false");
+        assert_eq!(snapshot.items[0].triage_state, None);
+        assert_eq!(snapshot.items[0].triage_at, None);
+        assert_eq!(snapshot.triaged, None, "无 stats 时历史计数为 None");
+        assert_eq!(snapshot.untriaged, None);
+        assert!(!snapshot.items[0].is_triaged());
+    }
+
+    #[test]
+    fn inbox_parses_history_triage_fields_and_counts() {
+        let body = json!({
+            "version": "qs.view.v1",
+            "view": "inbox",
+            "rev": 9,
+            "as_of": "2026-12-09T09:00:00Z",
+            "items": [
+                {"id": "i2", "source": "zentao_bugs:mine", "external_id": "73378",
+                 "kind": "bug", "priority": "1", "title": "已转待办",
+                 "status": "triaged", "received_at": "2026-12-09T08:00:00.000Z",
+                 "url": "https://example.com/bug/73378",
+                 "triaged": true, "triage_id": "r1", "triage_state": "valid",
+                 "triage_task_id": "t1", "triage_dispatch_id": null,
+                 "triage_reason": null, "triage_note": "顺手修",
+                 "triage_actor": "user", "triage_at": "2026-12-09T08:30:00.000Z"},
+                {"id": "i1", "source": "zentao_bugs:mine", "external_id": "73379",
+                 "kind": "bug", "title": "待分诊", "status": "new",
+                 "received_at": "2026-12-09T08:45:00.000Z",
+                 "triaged": false, "triage_id": null, "triage_state": null,
+                 "triage_task_id": null, "triage_dispatch_id": null,
+                 "triage_reason": null, "triage_note": null,
+                 "triage_actor": null, "triage_at": null}
+            ],
+            "page": {"total": 2},
+            "stats": {"triaged": 1, "untriaged": 1}
+        });
+        let snapshot = InboxSnapshot::from_json(&body).expect("parse");
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.triaged, Some(1));
+        assert_eq!(snapshot.untriaged, Some(1));
+
+        let done = &snapshot.items[0];
+        assert!(done.is_triaged());
+        assert!(done.triaged);
+        assert_eq!(done.triage_id.as_deref(), Some("r1"));
+        assert_eq!(done.triage_state.as_deref(), Some("valid"));
+        assert_eq!(done.triage_task_id.as_deref(), Some("t1"));
+        assert_eq!(done.triage_note.as_deref(), Some("顺手修"));
+        assert_eq!(done.triage_actor.as_deref(), Some("user"));
+        assert_eq!(done.triage_at.as_deref(), Some("2026-12-09T08:30:00.000Z"));
+        assert_eq!(
+            done.handled_at(),
+            Some("2026-12-09T08:30:00.000Z"),
+            "已分诊按处理时间"
+        );
+
+        let pending = &snapshot.items[1];
+        assert!(!pending.is_triaged());
+        assert!(!pending.triaged);
+        assert_eq!(pending.triage_state, None);
+        assert_eq!(
+            pending.handled_at(),
+            Some("2026-12-09T08:45:00.000Z"),
+            "未分诊回退收到时间"
+        );
+    }
+
+    #[test]
+    fn inbox_history_path_clamps_limit_and_sets_history_flag() {
+        assert_eq!(inbox_history_path(50), "/v1/views/inbox?limit=50&history=1");
+        assert_eq!(inbox_history_path(0), "/v1/views/inbox?limit=1&history=1");
+        assert_eq!(
+            inbox_history_path(999),
+            "/v1/views/inbox?limit=200&history=1"
+        );
     }
 
     #[test]

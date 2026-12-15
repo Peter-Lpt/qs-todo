@@ -33,3 +33,4 @@
 | [0026](0026-rest-transport.md) | 统一 REST 适配层：分页/cursor/增量/限流；GitLab/GitHub 内置 | I9 |
 | [0027](0027-today-board-and-float-recent-done.md) | 今日页轻看板（4 格数字）+ 悬浮窗最近解决/标题手势/拖拽把手 | I1 / I7 |
 | [0028](0028-today-done-timeline.md) | 今日页完成时间线（今天/昨天/更早）+ 本地日界统计 + 超期降权 | I1 / I7 |
+| [0029](0029-inbox-history.md) | 消息页历史与来源信息：inbox `history=1` + 分诊结果/时间字段 | I4 / I7 |

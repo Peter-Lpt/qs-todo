@@ -439,6 +439,331 @@ fn inbox_view_hides_triaged_items() {
 }
 
 #[test]
+fn inbox_history_returns_all_sorted_by_handled_time_with_triage_fields() {
+    let db = db();
+    let item_a = create_task(
+        &db,
+        "dev-a",
+        "item-a",
+        json!({
+            "op": "item.upsert",
+            "source_id": "zentao_bugs:mine",
+            "external_id": "1001",
+            "kind": "bug",
+            "title": "已转待办",
+            "status": "triaged",
+            "received_at": "2026-12-09T08:00:00.000Z",
+        }),
+    );
+    let item_b = create_task(
+        &db,
+        "dev-a",
+        "item-b",
+        json!({
+            "op": "item.upsert",
+            "source_id": "zentao_bugs:mine",
+            "external_id": "1002",
+            "kind": "bug",
+            "title": "待分诊",
+            "status": "new",
+            "received_at": "2026-12-09T10:00:00.000Z",
+        }),
+    );
+    let item_c = create_task(
+        &db,
+        "dev-a",
+        "item-c",
+        json!({
+            "op": "item.upsert",
+            "source_id": "gitlab:issues",
+            "external_id": "iid-7",
+            "kind": "issue",
+            "title": "已忽略",
+            "status": "ignored",
+            "received_at": "2026-12-09T09:00:00.000Z",
+        }),
+    );
+    let task_a = create_task(
+        &db,
+        "dev-a",
+        "task-a",
+        json!({ "op": "task.create", "title": "转出的待办" }),
+    );
+    create_task(
+        &db,
+        "dev-a",
+        "triage-a",
+        json!({
+            "op": "triage",
+            "item_id": item_a,
+            "state": "valid",
+            "task_id": task_a,
+            "note": "顺手修",
+            "actor": "user",
+        }),
+    );
+    create_task(
+        &db,
+        "dev-a",
+        "triage-c",
+        json!({
+            "op": "triage",
+            "item_id": item_c,
+            "state": "invalid",
+            "reason": "not_mine",
+        }),
+    );
+    // 固定处理时间：a=11:00（最新），c=09:30；b 未分诊回退 received_at=10:00。
+    let pin = |item: &str, at: &str| {
+        db.conn()
+            .execute(
+                "UPDATE triage SET created_at = ?1, updated_at = ?1 WHERE item_id = ?2",
+                [at, item],
+            )
+            .expect("pin triage time");
+    };
+    pin(&item_a, "2026-12-09T11:00:00.000Z");
+    pin(&item_c, "2026-12-09T09:30:00.000Z");
+
+    // 默认 inbox 行为不变：仅待分诊 b，原默认字段，stats 仍为 {}。
+    let before = query(&db, "inbox", &[]).expect("default inbox");
+    assert_eq!(before.items.len(), 1);
+    assert_eq!(before.items[0]["id"], json!(item_b));
+    assert_eq!(before.total, 1);
+    assert_eq!(before.stats, json!({}));
+    assert_eq!(
+        before.fields,
+        qs_core::views::view("inbox").unwrap().default_fields
+    );
+    assert!(
+        before.items[0].get("triaged").is_none(),
+        "默认 inbox 不返回历史字段"
+    );
+
+    // history=1：全部（待分诊 + 已分诊），按处理时间倒序：a(11:00) → b(10:00) → c(09:30)。
+    let history = query(&db, "inbox", &[("history", "1")]).expect("history inbox");
+    assert_eq!(history.fields, qs_core::views::INBOX_HISTORY_DEFAULT_FIELDS);
+    assert_eq!(history.total, 3);
+    assert_eq!(history.stats, json!({ "triaged": 2, "untriaged": 1 }));
+    let ids: Vec<&str> = history
+        .items
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![item_a.as_str(), item_b.as_str(), item_c.as_str()]);
+
+    let a = &history.items[0];
+    assert_eq!(a["source"], json!("zentao_bugs:mine"));
+    assert_eq!(a["external_id"], json!("1001"));
+    assert_eq!(a["triaged"], json!(true));
+    assert_eq!(a["status"], json!("triaged"));
+    assert_eq!(a["triage_state"], json!("valid"));
+    assert_eq!(a["triage_task_id"], json!(task_a));
+    assert_eq!(a["triage_note"], json!("顺手修"));
+    assert_eq!(a["triage_actor"], json!("user"));
+    assert_eq!(a["triage_at"], json!("2026-12-09T11:00:00.000Z"));
+    assert!(a["triage_id"].as_str().is_some());
+
+    let b = &history.items[1];
+    assert_eq!(b["triaged"], json!(false));
+    assert_eq!(b["triage_id"], Value::Null);
+    assert_eq!(b["triage_state"], Value::Null);
+    assert_eq!(b["triage_at"], Value::Null);
+    assert_eq!(b["received_at"], json!("2026-12-09T10:00:00.000Z"));
+
+    let c = &history.items[2];
+    assert_eq!(c["triaged"], json!(true));
+    assert_eq!(c["triage_state"], json!("invalid"));
+    assert_eq!(c["triage_reason"], json!("not_mine"));
+    assert_eq!(c["triage_at"], json!("2026-12-09T09:30:00.000Z"));
+
+    // 历史模式下过滤 + 显式 fields 收窄同样生效（stats 跟随过滤集合）。
+    let narrowed = query(
+        &db,
+        "inbox",
+        &[
+            ("history", "1"),
+            ("filter.source", "zentao_bugs:mine"),
+            ("filter.status", "triaged"),
+            ("fields", "id,title,triaged,triage_state,triage_at"),
+        ],
+    )
+    .expect("narrowed history");
+    assert_eq!(narrowed.total, 1);
+    assert_eq!(narrowed.stats, json!({ "triaged": 1, "untriaged": 0 }));
+    assert_eq!(
+        narrowed.fields,
+        vec!["id", "title", "triaged", "triage_state", "triage_at"]
+    );
+    assert_eq!(narrowed.items[0].len(), 5);
+    assert_eq!(narrowed.items[0]["id"], json!(item_a));
+
+    // 默认模式请求分诊字段容错返回 false/null，不报错、不改变待分诊集合。
+    let compat = query(
+        &db,
+        "inbox",
+        &[("fields", "id,triaged,triage_state,triage_at")],
+    )
+    .expect("non-history triage fields");
+    assert_eq!(compat.total, 1);
+    assert_eq!(compat.items[0]["id"], json!(item_b));
+    assert_eq!(compat.items[0]["triaged"], json!(false));
+    assert_eq!(compat.items[0]["triage_state"], Value::Null);
+    assert_eq!(compat.items[0]["triage_at"], Value::Null);
+
+    // history=0 / false 与缺省一致；非法取值或用于非 inbox 视图报 invalid_argument。
+    for raw in ["0", "false"] {
+        let off = query(&db, "inbox", &[("history", raw)]).expect("history off");
+        assert_eq!(off.total, 1);
+        assert_eq!(off.fields, before.fields);
+        assert_eq!(off.stats, json!({}));
+    }
+    assert_eq!(
+        core_code(&query(&db, "inbox", &[("history", "2")]).unwrap_err()),
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        core_code(&query(&db, "tasks", &[("history", "1")]).unwrap_err()),
+        ErrorCode::InvalidArgument
+    );
+}
+
+#[test]
+fn inbox_history_uses_latest_live_triage_and_respects_soft_deletes() {
+    let db = db();
+    let item_multi = create_task(
+        &db,
+        "dev-a",
+        "item-multi",
+        json!({
+            "op": "item.upsert",
+            "source_id": "zentao_bugs:mine",
+            "external_id": "2001",
+            "kind": "bug",
+            "title": "多次分诊",
+            "received_at": "2026-12-09T08:00:00.000Z",
+        }),
+    );
+    let item_deleted = create_task(
+        &db,
+        "dev-a",
+        "item-deleted-triage",
+        json!({
+            "op": "item.upsert",
+            "source_id": "zentao_bugs:mine",
+            "external_id": "2002",
+            "kind": "bug",
+            "title": "分诊行被软删",
+            "received_at": "2026-12-09T09:00:00.000Z",
+        }),
+    );
+    let task = create_task(
+        &db,
+        "dev-a",
+        "task-multi",
+        json!({ "op": "task.create", "title": "转出的待办" }),
+    );
+
+    // 同一 item 两条分诊：invalid(08:10) 在前、valid(08:40) 在后；历史取最新一条。
+    create_task(
+        &db,
+        "dev-a",
+        "triage-m1",
+        json!({
+            "op": "triage",
+            "item_id": item_multi,
+            "state": "invalid",
+            "reason": "not_mine",
+        }),
+    );
+    create_task(
+        &db,
+        "dev-a",
+        "triage-m2",
+        json!({
+            "op": "triage",
+            "item_id": item_multi,
+            "state": "valid",
+            "task_id": task,
+        }),
+    );
+    db.conn()
+        .execute(
+            "UPDATE triage SET created_at = ?1, updated_at = ?1 WHERE item_id = ?2 AND state = 'invalid'",
+            ["2026-12-09T08:10:00.000Z", &item_multi],
+        )
+        .expect("pin invalid");
+    db.conn()
+        .execute(
+            "UPDATE triage SET created_at = ?1, updated_at = ?1 WHERE item_id = ?2 AND state = 'valid'",
+            ["2026-12-09T08:40:00.000Z", &item_multi],
+        )
+        .expect("pin valid");
+
+    // 另一条分诊行被软删：不算已分诊，回落到待分诊（与 NOT EXISTS 口径一致）。
+    create_task(
+        &db,
+        "dev-a",
+        "triage-d",
+        json!({
+            "op": "triage",
+            "item_id": item_deleted,
+            "state": "invalid",
+        }),
+    );
+    db.conn()
+        .execute(
+            "UPDATE triage SET deleted_at = ?1 WHERE item_id = ?2",
+            ["2026-12-09T09:10:00.000Z", &item_deleted],
+        )
+        .expect("soft delete triage");
+
+    let history = query(&db, "inbox", &[("history", "1")]).expect("history");
+    assert_eq!(history.total, 2);
+    assert_eq!(history.stats, json!({ "triaged": 1, "untriaged": 1 }));
+    // 排序：软删分诊的 item 回退 received_at(09:00) → multi 处理时间 08:40。
+    let ids: Vec<&str> = history
+        .items
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![item_deleted.as_str(), item_multi.as_str()]);
+
+    let multi = history
+        .items
+        .iter()
+        .find(|row| row["id"] == json!(item_multi))
+        .expect("multi row");
+    assert_eq!(multi["triaged"], json!(true));
+    assert_eq!(
+        multi["triage_state"],
+        json!("valid"),
+        "取最新一条未删除分诊"
+    );
+    assert_eq!(multi["triage_task_id"], json!(task));
+    assert_eq!(multi["triage_at"], json!("2026-12-09T08:40:00.000Z"));
+    assert!(
+        multi.get("triage_reason").is_some(),
+        "最新行理由为空也返回 null"
+    );
+
+    let deleted = history
+        .items
+        .iter()
+        .find(|row| row["id"] == json!(item_deleted))
+        .expect("deleted-triage row");
+    assert_eq!(deleted["triaged"], json!(false));
+    assert_eq!(deleted["triage_state"], Value::Null);
+    assert_eq!(deleted["triage_at"], Value::Null);
+
+    // 默认 inbox 同样把「分诊行已软删」的消息视为待分诊。
+    let default = query(&db, "inbox", &[]).expect("default");
+    assert_eq!(default.total, 1);
+    assert_eq!(default.items[0]["id"], json!(item_deleted));
+    assert_eq!(default.stats, json!({}));
+}
+
+#[test]
 fn task_view_projects_tags_source_external_url_and_filters_by_tag() {
     let db = db();
     let id = create_task(

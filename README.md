@@ -2,7 +2,7 @@
 
 本地优先、单机的待办系统：数据只存在本机 SQLite，所有写入都是可审计、可幂等、可撤销的批次，
 人类与 agent 共用同一套 HTTP / CLI 写入口。内核用 Rust（edition 2024，MSRV 1.89），
-桌面端用 [CPUI](https://crates.io/crates/cpui) 0.1.4（immediate-mode / CPU 渲染）。
+桌面端用 [CPUI](https://crates.io/crates/cpui) 0.3（immediate-mode / CPU 渲染）。
 
 ## 核心特性
 
@@ -19,7 +19,8 @@
   走 REST；PIF / WPS 走本机命令桥接（路径属机器层，仓库不含本机路径）。声明式 schema 驱动表单与校验；
   第三方可用可执行协议插件（stdin/stdout JSON）放到 `<data_dir>/plugins/`，不改核心代码。
   外部关闭 → 本地按 `reconcile_mode` / `reconcile_guard` 对账完成，本地手改默认不被覆盖。
-- **桌面端**：CPUI 主窗（今日 / 执行 / 收件箱 / 监控 / 日志 / 设置）+ 可缩放悬浮窗 + 非模态详情抽屉 + 桶内拖拽排序。
+- **桌面端**：CPUI 主窗（今日 / 执行 / 消息 / 回顾 / 回收站 + 数据源 / 设置）+ 可缩放悬浮窗 + 非模态详情抽屉 + 桶内拖拽排序；
+  回顾页按天查看/搜索历史完成记录，消息页保留待分诊与已分诊历史及来源，数据源独立成页管理凭据与拉取。
 
 ## 架构
 
@@ -92,7 +93,7 @@ bash scripts/ui-audit.sh          # 多场景截图 + OCR 断言（产物在 tar
 | 文档 | 内容 |
 |---|---|
 | [`docs/contract/I1-I8.md`](docs/contract/I1-I8.md) | 不可逆决策 I1–I11：行契约、批次、事件、投影、双库、进程边界、版本、ext、集成、执行会话、agent 接入 |
-| [`docs/adr/`](docs/adr/README.md) | 20 份 ADR：每个决策的背景、备选与否决理由、可测试的不变量 |
+| [`docs/adr/`](docs/adr/README.md) | 29 份 ADR：每个决策的背景、备选与否决理由、可测试的不变量 |
 | [`contracts/README.md`](contracts/README.md) | fixture 格式约定；`contracts/v1/` 是并行开发的唯一接口真相 |
 | [`docs/STATUS.md`](docs/STATUS.md) | 项目状态：已具备的能力、如何验证、下一步与已知限制 |
 | [`agent/README.md`](agent/README.md) | agent 接入的安装、卸载与调试 |

@@ -371,6 +371,55 @@ pub fn tag_chip(ui: &mut Ui<'_>, text: &str) {
     chip(ui, text, theme::text2(), theme::inset());
 }
 
+/// 可选标签 chip 的状态：未选 / 部分选中（批量混合）/ 已选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagPickState {
+    Off,
+    Mixed,
+    On,
+}
+
+/// 可点的标签挑选 chip：点一下加/去掉；On 带勾、Mixed 带横线，Off 保持淡底。
+pub fn tag_pick_chip(ui: &mut Ui<'_>, text: &str, state: TagPickState) -> Response {
+    let (fg, bg) = match state {
+        TagPickState::Off => (theme::text2(), theme::inset()),
+        TagPickState::On | TagPickState::Mixed => (theme::accent(), theme::accent_weak()),
+    };
+    let (_, response) = ui
+        .container(
+            Style::row()
+                .h(22.0)
+                .px(7.0)
+                .gap(4.0)
+                .rounded(5.0)
+                .bg(bg)
+                .items_center(),
+        )
+        .hover(|style| {
+            style.bg(if state == TagPickState::Off {
+                theme::hover()
+            } else {
+                theme::accent_weak()
+            })
+        })
+        .children_with_response(|ui| {
+            match state {
+                TagPickState::On => {
+                    ui.icon(IconName::Check).size(10.0).text_color(fg);
+                }
+                TagPickState::Mixed => {
+                    ui.icon(IconName::Minus).size(10.0).text_color(fg);
+                }
+                TagPickState::Off => {}
+            }
+            ui.text(text).text_size(10.5).text_color(fg).truncate();
+        });
+    if response.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

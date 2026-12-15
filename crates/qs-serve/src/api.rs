@@ -705,12 +705,26 @@ async fn view_named(
                 Ok(format) => format,
                 Err(err) => return err_response(err),
             };
-            empty_view("trash", &fields, format)
+            empty_view("trash", &fields, format, json!({}))
         }
         "inbox" | "executions" | "sources" | "summary-stats" => {
             let spec = views::view(&view).expect("view registry is static");
+            // 桩没有真数据：仍按真库口径校验 history 参数与历史默认字段，便于契约对拍。
+            let history = match qs_store::query::parse_history(spec, &query) {
+                Ok(history) => history,
+                Err(StoreError::Core(err)) => return err_response(err),
+                Err(other) => {
+                    return err_response(QsError::new(
+                        ErrorCode::InternalError,
+                        format!("view query failed: {other}"),
+                    ));
+                }
+            };
             let fields = match parse_fields(&query, spec) {
                 Ok(Some(fields)) => fields,
+                Ok(None) if view == "inbox" && history => {
+                    views::INBOX_HISTORY_DEFAULT_FIELDS.to_vec()
+                }
                 Ok(None) => spec.default_fields.to_vec(),
                 Err(err) => return err_response(err),
             };
@@ -718,7 +732,12 @@ async fn view_named(
                 Ok(format) => format,
                 Err(err) => return err_response(err),
             };
-            empty_view(&view, &fields, format)
+            let stats = if view == "inbox" && history {
+                json!({ "triaged": 0, "untriaged": 0 })
+            } else {
+                json!({})
+            };
+            empty_view(&view, &fields, format, stats)
         }
         other => err_response(QsError::with_details(
             ErrorCode::ViewNotFound,
@@ -1133,7 +1152,7 @@ fn command_view(db: &qs_store::Db, view: &str, args: &Value) -> Response {
     }
 }
 
-fn empty_view(view: &str, fields: &[&str], format: qs_api::Format) -> Response {
+fn empty_view(view: &str, fields: &[&str], format: qs_api::Format, stats: Value) -> Response {
     let projected: Vec<Map<String, Value>> = Vec::new();
     match format {
         qs_api::Format::Json => json_ok(json!({
@@ -1143,7 +1162,7 @@ fn empty_view(view: &str, fields: &[&str], format: qs_api::Format) -> Response {
             "rev": 42,
             "items": projected,
             "page": {"next_cursor": null, "total": 0},
-            "stats": {},
+            "stats": stats,
         })),
         qs_api::Format::Md => plain_text(render::render_md(fields, &projected)),
         qs_api::Format::Text => plain_text(render::render_text(fields, &projected)),
@@ -1248,6 +1267,16 @@ fn filter_value(query: &HashMap<String, String>, field: &str) -> Option<(String,
 
 fn build_tasks_view(state: &StubState, name: &str, query: &HashMap<String, String>) -> Response {
     let spec = views::view(name).expect("view registry is static");
+    // 与真库口径一致：history 仅 inbox 支持（tasks/today 传 history=1 → invalid_argument）。
+    if let Err(err) = qs_store::query::parse_history(spec, query) {
+        return match err {
+            StoreError::Core(err) => err_response(err),
+            other => err_response(QsError::new(
+                ErrorCode::InternalError,
+                format!("view query failed: {other}"),
+            )),
+        };
+    }
     let fields = match parse_fields(query, spec) {
         Ok(Some(fields)) => fields,
         Ok(None) => spec.default_fields.to_vec(),
@@ -2030,6 +2059,15 @@ async fn ingest(State(state): State<Shared>, Json(body): Json<Value>) -> Respons
     }))
 }
 
+/// `has_credential` 以运行时口径为准：凭据文件或机器层 x-secret 任一有值即算已保存。
+fn effective_has_credential(source: &mut Value, machine: &Value) {
+    let id = source["id"].as_str().unwrap_or_default().to_owned();
+    let values = crate::integrations::machine_values(machine, &id);
+    if crate::integrations::machine_has_secret(&source["config_schema"], &values) {
+        source["has_credential"] = json!(true);
+    }
+}
+
 async fn sources_list(State(state): State<Shared>) -> Response {
     let guard = match lock_state(&state) {
         Ok(guard) => guard,
@@ -2037,7 +2075,14 @@ async fn sources_list(State(state): State<Shared>) -> Response {
     };
     if let Some(local) = guard.local_db.as_ref() {
         return match store_sources::list(local) {
-            Ok(items) => json_ok(json!({ "version": version::SOURCES, "items": items })),
+            Ok(mut items) => {
+                let data_dir = data_dir_of(&guard);
+                let machine = crate::integrations::load_machine(&data_dir);
+                for item in &mut items {
+                    effective_has_credential(item, &machine);
+                }
+                json_ok(json!({ "version": version::SOURCES, "items": items }))
+            }
             Err(StoreError::Core(err)) => err_response(err),
             Err(other) => store_error(other),
         };
@@ -2069,7 +2114,9 @@ async fn sources_create(State(state): State<Shared>, Json(body): Json<Value>) ->
         return err_response(error);
     }
     match store_sources::create(local, &body, &data_dir) {
-        Ok(source) => {
+        Ok(mut source) => {
+            let machine = crate::integrations::load_machine(&data_dir);
+            effective_has_credential(&mut source, &machine);
             mirror_project_config(&guard);
             json_ok(json!({ "version": version::SOURCES, "item": source }))
         }
@@ -2099,7 +2146,9 @@ async fn sources_update(
         return err_response(error);
     }
     match store_sources::update(local, &id, &body, &data_dir) {
-        Ok(source) => {
+        Ok(mut source) => {
+            let machine = crate::integrations::load_machine(&data_dir);
+            effective_has_credential(&mut source, &machine);
             mirror_project_config(&guard);
             json_ok(json!({ "version": version::SOURCES, "item": source }))
         }
@@ -2249,6 +2298,10 @@ fn store_error(error: StoreError) -> Response {
 }
 
 /// 建/改源前归一（ADR-0023）：插件 id、schema、项目值/机器值拆分、按插件 schema 校验。
+///
+/// 局部更新（GUI 编辑表单只带 `name/config/credentials`，不带 `plugin_id`）从库里补插件与 schema；
+/// 凭据按字段「留空不改」：校验用「已存文件 + 机器层 x-secret + 本次提交」合并后的有效值。
+/// 新凭据写文件后由 `mirror_project_config` 回写机器层，运行时「文件打底 + 机器层覆盖」自然拿到新值。
 fn normalize_source_body(
     state: &StubState,
     id: Option<&str>,
@@ -2269,18 +2322,39 @@ fn normalize_source_body(
             "source body must be an object",
         ));
     };
+    let source_id = id
+        .map(str::to_owned)
+        .or_else(|| object.get("id").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default();
+    let current = if source_id.is_empty() {
+        None
+    } else {
+        state
+            .local_db
+            .as_ref()
+            .and_then(|local| store_sources::get(local, &source_id).ok().flatten())
+    };
     let raw = object
         .get("plugin_id")
         .and_then(Value::as_str)
         .or_else(|| object.get("kind").and_then(Value::as_str))
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            current.as_ref().and_then(|source| {
+                source["plugin_id"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| source["kind"].as_str())
+                    .map(str::to_owned)
+            })
+        })
         .unwrap_or_default();
     if raw.trim().is_empty() {
-        // 局部更新（只带 config/credentials）沿用库里的插件。
         return Ok(());
     }
-    let Some(plugin) = catalog.get(raw) else {
+    let Some(plugin) = catalog.get(&raw) else {
         // 纯接收源（push/cron）没有插件：保留配置快照，poll 时报「未安装」。
-        let raw = raw.to_owned();
         object.insert("plugin_id".to_owned(), json!(raw));
         object.insert("kind".to_owned(), json!(raw));
         if object.get("config_schema").is_none_or(Value::is_null) {
@@ -2292,35 +2366,55 @@ fn normalize_source_body(
         return Ok(());
     };
     let plugin_id = plugin.id().to_owned();
-    let config = object.get("config").cloned().unwrap_or_else(|| json!({}));
-    let credential = object
-        .get("credentials")
+    let config = object
+        .get("config")
         .cloned()
+        .or_else(|| current.as_ref().map(|source| source["config"].clone()))
         .unwrap_or_else(|| json!({}));
-    let (project, machine, credential) = ints::split_config(
+    let provided = object.get("credentials").cloned();
+    let (project, machine, provided_secret) = ints::split_config(
         Some(plugin.schema()),
         &config,
-        Some(&credential),
+        provided.as_ref(),
         &plugin_id,
     );
-    let credential = credential.unwrap_or_else(|| json!({}));
-    let source_id = id
-        .map(str::to_owned)
-        .or_else(|| object.get("id").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default();
+    let provided_secret = provided_secret.unwrap_or_else(|| json!({}));
+    let machine_before = ints::load_machine(&data_dir);
+    let machine_values_before = ints::machine_values(&machine_before, &source_id);
+    // 有效凭据 = 已存凭据文件 + 机器层 x-secret + 本次提交（新值覆盖旧值）。
+    let mut effective = serde_json::Map::new();
+    if !source_id.is_empty()
+        && let Ok(Some(existing)) = store_sources::read_credential(&data_dir, &source_id)
+        && let Some(existing) = existing.as_object()
+    {
+        effective.extend(existing.clone());
+    }
+    if let Some(properties) = plugin.schema()["properties"].as_object() {
+        for (key, property) in properties {
+            if property["x-secret"].as_bool().unwrap_or(false)
+                && let Some(value) = machine_values_before.get(key).and_then(Value::as_str)
+            {
+                effective.insert(key.clone(), Value::String(value.to_owned()));
+            }
+        }
+    }
+    if let Some(secrets) = provided_secret.as_object() {
+        effective.extend(secrets.clone());
+    }
+    let effective_credential = (!effective.is_empty()).then_some(Value::Object(effective));
+    ints::validate_source(plugin, &project, effective_credential.as_ref())?;
     if !source_id.is_empty() && machine.as_object().is_some_and(|values| !values.is_empty()) {
         ints::update_machine_values(&data_dir, &source_id, &machine)?;
     }
-    ints::validate_source(plugin, &project, Some(&credential))?;
     object.insert("plugin_id".to_owned(), json!(plugin_id));
     object.insert("kind".to_owned(), json!(plugin_id));
     object.insert("config_schema".to_owned(), plugin.schema().clone());
     object.insert("config".to_owned(), project);
-    if credential
+    if provided_secret
         .as_object()
         .is_some_and(|values| !values.is_empty())
     {
-        object.insert("credentials".to_owned(), credential);
+        object.insert("credentials".to_owned(), provided_secret);
     } else {
         object.remove("credentials");
     }

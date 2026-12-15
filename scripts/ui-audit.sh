@@ -159,7 +159,7 @@ OCR="$OUT/ui-audit.ocr.txt"
 xcrun swift scripts/ui_ocr.swift "$OUT/ui-audit.png" > "$OCR" 2>"$OUT/ocr-stderr.log" || {
   echo "ui-audit: OCR 失败" >&2; cat "$OUT/ocr-stderr.log" >&2; exit 1;
 }
-# 「已经完成的任务」这一组在列表改成按标签分组后没了，改断言常驻的快速添加行与未分类组头。
+# 「已经完成的任务」这一组在列表改成按标签分组后没了，改断言常驻的快速添加行与未分类分类标记。
 for expected in "QS-TODO" "写周报" "改标题" "添加待办" "禅道登录修复" "#7788" "bug"; do
   if ! ocr_has "$OCR" "$expected"; then
     echo "ui-audit FAIL: 截图里识别不到「$expected」" >&2
@@ -292,8 +292,8 @@ for expected in "设置" "通用" "跟随系统" "默认优先级" "默认截止
 done
 echo "ui-audit settings OCR OK: $(wc -l < "$OCR2" | tr -d ' ') 行文本"
 
-echo "== ui-audit: settings integrations section =="
-QS_DATA_DIR="$DATA" QS_SERVER="http://127.0.0.1:$PORT" QS_UI_AUDIT=1 QS_UI_AUDIT_SECONDS=3 QS_UI_AUDIT_PAGE=settings QS_UI_AUDIT_SECTION=integrations \
+echo "== ui-audit: sources page =="
+QS_DATA_DIR="$DATA" QS_SERVER="http://127.0.0.1:$PORT" QS_UI_AUDIT=1 QS_UI_AUDIT_SECONDS=3 QS_UI_AUDIT_PAGE=sources \
   ./target/debug/qs-app >"$OUT/app-settings-integrations-stdout.log" 2>"$OUT/app-settings-integrations-stderr.log" &
 APP_PID=$!
 WIN=""
@@ -302,13 +302,13 @@ for _ in $(seq 1 40); do
   sleep 0.15
 done
 if [[ -z "${WIN:-}" ]]; then
-  echo "ui-audit: 等不到集成设置分区窗口" >&2
+  echo "ui-audit: 等不到数据源页窗口" >&2
   cat "$OUT/app-settings-integrations-stderr.log" >&2 || true
   exit 1
 fi
 read -r WINDOW_ID WIDTH HEIGHT <<<"$WIN"
 screencapture -x -l"$WINDOW_ID" "$OUT/ui-audit-settings-integrations.png"
-[[ -s "$OUT/ui-audit-settings-integrations.png" ]] || { echo "ui-audit: 集成设置分区截图失败" >&2; exit 1; }
+[[ -s "$OUT/ui-audit-settings-integrations.png" ]] || { echo "ui-audit: 数据源页截图失败" >&2; exit 1; }
 set +e
 wait "$APP_PID"
 set -e
@@ -318,16 +318,16 @@ echo "audit-settings-integrations: ${INTEGRATIONS_JSON:-<none>}"
 [[ -n "$INTEGRATIONS_JSON" ]] || { echo "ui-audit: 集成设置分区没输出审计 JSON" >&2; cat "$OUT/app-settings-integrations-stderr.log" >&2; exit 1; }
 OCR_INTEGRATIONS="$OUT/ui-audit-settings-integrations.ocr.txt"
 xcrun swift scripts/ui_ocr.swift "$OUT/ui-audit-settings-integrations.png" > "$OCR_INTEGRATIONS" 2>"$OUT/ocr-integrations-stderr.log" || {
-  echo "ui-audit: 集成设置分区 OCR 失败" >&2; cat "$OUT/ocr-integrations-stderr.log" >&2; exit 1;
+  echo "ui-audit: 数据源页 OCR 失败" >&2; cat "$OUT/ocr-integrations-stderr.log" >&2; exit 1;
 }
 # 源卡片上的「测试连接 / 编辑」是图标按钮（文字只在 tooltip 里，OCR 拍不到），
-# 这里断言的是真正渲染出来的文案：通用配置区、自动拉取、集成源表头与新建按钮。
-for expected in "集成设置" "自动拉取" "通用配置" "集成源" "新建集成"; do
+# 这里断言的是真正渲染出来的文案：数据源页标题、凭据存储位置、自动拉取、通用配置与新建按钮。
+for expected in "数据源" "凭据存储位置" "自动拉取" "通用配置" "数据源列表" "新建数据源"; do
   if ! ocr_has "$OCR_INTEGRATIONS" "$expected"; then
     echo "ui-audit FAIL: 集成设置分区识别不到「$expected」" >&2; cat "$OCR_INTEGRATIONS" >&2; exit 1
   fi
 done
-echo "ui-audit integrations OCR OK: $(wc -l < "$OCR_INTEGRATIONS" | tr -d ' ') 行文本"
+echo "ui-audit sources OCR OK: $(wc -l < "$OCR_INTEGRATIONS" | tr -d ' ') 行文本"
 
 echo "== ui-audit: settings triggers section =="
 QS_DATA_DIR="$DATA" QS_SERVER="http://127.0.0.1:$PORT" QS_UI_AUDIT=1 QS_UI_AUDIT_SECONDS=3 QS_UI_AUDIT_PAGE=settings QS_UI_AUDIT_SECTION=triggers \
@@ -378,7 +378,7 @@ for expected in "触发器" "禅道" "自动派发" "试运行" "新建触发器
 done
 echo "ui-audit triggers OCR OK: $(wc -l < "$OCR_TRIGGERS" | tr -d ' ') 行文本"
 echo "== ui-audit: settings edit form (schema 驱动) =="
-QS_DATA_DIR="$DATA" QS_SERVER="http://127.0.0.1:$PORT" QS_UI_AUDIT=1 QS_UI_AUDIT_SECONDS=3 QS_UI_AUDIT_PAGE=settings QS_UI_AUDIT_SECTION=integrations QS_UI_AUDIT_EDIT=script:todoist \
+QS_DATA_DIR="$DATA" QS_SERVER="http://127.0.0.1:$PORT" QS_UI_AUDIT=1 QS_UI_AUDIT_SECONDS=3 QS_UI_AUDIT_PAGE=sources QS_UI_AUDIT_EDIT=script:todoist \
   ./target/debug/qs-app >"$OUT/app-settings-edit-stdout.log" 2>"$OUT/app-settings-edit-stderr.log" &
 APP_PID=$!
 WIN=""
@@ -387,7 +387,7 @@ for _ in $(seq 1 40); do
   sleep 0.15
 done
 if [[ -z "${WIN:-}" ]]; then
-  echo "ui-audit: 等不到编辑表单窗口" >&2
+  echo "ui-audit: 等不到数据源编辑表单窗口" >&2
   cat "$OUT/app-settings-edit-stderr.log" >&2 || true
   exit 1
 fi
@@ -407,7 +407,7 @@ OCR3="$OUT/ui-audit-settings-edit.ocr.txt"
 xcrun swift scripts/ui_ocr.swift "$OUT/ui-audit-settings-edit.png" > "$OCR3" 2>"$OUT/ocr-settings-edit-stderr.log" || {
   echo "ui-audit: 编辑表单 OCR 失败" >&2; cat "$OUT/ocr-settings-edit-stderr.log" >&2; exit 1;
 }
-for expected in "编辑：script:todoist" "project" "凭据" "保存"; do
+for expected in "编辑：script:todoist" "项目" "凭据" "存储位置" "保存"; do
   if ! ocr_has "$OCR3" "$expected"; then
     echo "ui-audit FAIL: 编辑表单识别不到「$expected」" >&2
     cat "$OCR3" >&2
@@ -497,7 +497,7 @@ OCR_INBOX="$OUT/ui-audit-inbox.ocr.txt"
 xcrun swift scripts/ui_ocr.swift "$OUT/ui-audit-inbox.png" > "$OCR_INBOX" 2>"$OUT/ocr-inbox-stderr.log" || {
   echo "ui-audit: 消息页 OCR 失败" >&2; cat "$OUT/ocr-inbox-stderr.log" >&2; exit 1;
 }
-for expected in "消息" "登录页 500" "转今日" "无效" "有效"; do
+for expected in "消息" "登录页 500" "转今日" "无效" "已做" "其他"; do
   if ! ocr_has "$OCR_INBOX" "$expected"; then
     echo "ui-audit FAIL: 消息页识别不到「$expected」" >&2; cat "$OCR_INBOX" >&2; exit 1
   fi

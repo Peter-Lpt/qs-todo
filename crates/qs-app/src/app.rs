@@ -1,12 +1,12 @@
-//! CPUI 主窗：今日 / 执行 / 收件箱 / 监控 / 日志 / 设置，以及悬浮窗分流。
+//! CPUI 主窗：今日 / 执行 / 消息 / 回顾 / 回收站 + 数据源 / 设置，以及悬浮窗分流。
 //!
 //! 数据流：后台线程每 ~300ms 调 `/v1/events?since=`，seq 前进才重取快照
-//! （tasks + executions）；收件箱/摘要统计/集成注册表每 2s 兜底拉取。
+//! （tasks + executions）；消息（含历史）/摘要统计/集成注册表每 2s 兜底拉取。
 //! GUI 只是 API 客户端：不打开数据库、不拼 SQL（ADR-0005 / ADR-0012）。
 //!
 //! 色板/几何统一在 `crate::theme`，组合件在 `crate::ui_kit`。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use cpui::{
 use serde_json::Value;
 
 use crate::client::{
-    ChainSnapshot, ClientError, DayStats, ExecSnapshot, GuiClient, InboxItem, InboxSnapshot,
+    ChainSnapshot, ClientError, ExecSnapshot, GuiClient, InboxItem, InboxSnapshot,
     IntegrationTemplate, PollResult, ServeSettings, Snapshot, SourceItem, SourceTest, SummaryStats,
     TaskItem, TrashItem, TrashSnapshot,
 };
@@ -38,6 +38,14 @@ enum Update {
     /// 内置集成模板目录 + 通用配置 schema（新建集成 / 通用配置区用）。
     Integrations(crate::client::IntegrationsCatalog),
     SourceSaved(Box<SourceItem>),
+    /// 仅启停切换生效：替换卡片状态，不动正在打开的表单。
+    SourceToggled(Box<SourceItem>),
+    /// 保存/创建/启停/删除失败：`form` 为真时把原因内联回编辑/新建表单。
+    SourceFailed {
+        action: &'static str,
+        error: String,
+        form: bool,
+    },
     Polled {
         id: String,
         result: std::result::Result<PollResult, String>,
@@ -140,12 +148,15 @@ pub enum Page {
     Today,
     Executions,
     Inbox,
-    Monitor,
-    /// 日志页（触发链 v1，ADR-0015）。
-    Logs,
+    /// 回顾：按天/周/月回看完成了什么，支持搜索（替代原「监控」页）。
+    Review,
     /// 回收站（ADR-0018）：软删任务保留 30 天。
     Trash,
+    /// 数据源：集成源的新建/编辑/凭据/拉取/启停（从设置里独立成页）。
+    Sources,
     Settings,
+    /// 触发链日志页（仅保留给 `QS_UI_AUDIT_PAGE=logs` 的审计脚本，不再出现在侧栏）。
+    Logs,
 }
 
 impl Page {
@@ -155,10 +166,11 @@ impl Page {
             Page::Today => "today",
             Page::Executions => "executions",
             Page::Inbox => "inbox",
-            Page::Monitor => "monitor",
-            Page::Logs => "logs",
+            Page::Review => "review",
             Page::Trash => "trash",
+            Page::Sources => "sources",
             Page::Settings => "settings",
+            Page::Logs => "logs",
         }
     }
 
@@ -167,10 +179,11 @@ impl Page {
         match value {
             Some("executions") => Page::Executions,
             Some("inbox") => Page::Inbox,
-            Some("monitor") => Page::Monitor,
-            Some("logs") => Page::Logs,
+            Some("review") | Some("monitor") => Page::Review,
             Some("trash") => Page::Trash,
+            Some("sources") => Page::Sources,
             Some("settings") => Page::Settings,
+            Some("logs") => Page::Logs,
             _ => Page::Today,
         }
     }
@@ -220,6 +233,15 @@ impl InboxFilter {
     }
 }
 
+/// 消息页顶部视图：全部（待分诊 + 历史）/ 待分诊 / 已处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum InboxView {
+    #[default]
+    All,
+    Pending,
+    Handled,
+}
+
 impl GroupFilter {
     fn accepts(self, item: &TaskItem) -> bool {
         match self {
@@ -239,6 +261,31 @@ enum ExecFilter {
     All,
     Running,
     Finished,
+}
+
+/// 回顾页的时间范围：按本地日界筛选已完成任务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReviewRange {
+    Today,
+    Yesterday,
+    #[default]
+    ThisWeek,
+    LastWeek,
+    ThisMonth,
+    All,
+}
+
+impl ReviewRange {
+    fn label(self) -> &'static str {
+        match self {
+            ReviewRange::Today => "今天",
+            ReviewRange::Yesterday => "昨天",
+            ReviewRange::ThisWeek => "本周",
+            ReviewRange::LastWeek => "上周",
+            ReviewRange::ThisMonth => "本月",
+            ReviewRange::All => "全部",
+        }
+    }
 }
 
 /// 截止日期分组（今日页「超期 / 今日 / 无截止」）。
@@ -342,6 +389,13 @@ fn field_label(name: &str) -> &str {
         "link" => "链接列名",
         "repo" | "repository" => "仓库",
         "url" => "链接",
+        "reconcile_guard" => "写回守护",
+        "reconcile_mode" => "关闭后处理",
+        "labels" => "标签过滤",
+        "account" => "登录账号",
+        "aws_pif_script" => "PIF 脚本覆盖",
+        "wps_cli" => "WPS CLI 路径",
+        "wps_resolve_script" => "解析脚本路径",
         other => other,
     }
 }
@@ -371,6 +425,11 @@ fn option_label(value: &str) -> String {
         "createdBy" => "由我创建（createdBy）".to_owned(),
         "resolvedBy" => "由我解决（resolvedBy）".to_owned(),
         "closedBy" => "由我关闭（closedBy）".to_owned(),
+        "user_modified" => "用户改过就跳过（user_modified）".to_owned(),
+        "none" => "不守护（none）".to_owned(),
+        "suggest" => "只记录建议（suggest）".to_owned(),
+        "complete" => "自动完成（complete）".to_owned(),
+        "ignore" => "忽略（ignore）".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -390,6 +449,10 @@ struct FieldSpec {
     required: bool,
     /// 通用配置字段（`x-common`）：值在「集成通用配置」里统一设，单个源表单不渲染。
     common: bool,
+    /// 本机环境字段（`x-locator`，如解释器/脚本路径）：只存 machine.json，不进项目配置。
+    locator: bool,
+    /// schema `default`（枚举字段在旧配置缺失时回退显示，避免下拉框空白）。
+    default_value: Option<String>,
 }
 
 impl FieldSpec {
@@ -424,6 +487,8 @@ impl FieldSpec {
                         description: prop["description"].as_str().unwrap_or("").to_owned(),
                         required: required.contains(&name.as_str()),
                         common: prop["x-common"].as_bool().unwrap_or(false),
+                        locator: prop["x-locator"].as_bool().unwrap_or(false),
+                        default_value: prop["default"].as_str().map(str::to_owned),
                     })
                     .collect()
             })
@@ -441,6 +506,8 @@ struct EditForm {
     values: HashMap<String, String>,
     bools: HashMap<String, bool>,
     secrets: HashMap<String, String>,
+    /// 该源是否已有已保存凭据（`has_credential`）：决定输入框显示「已保存」还是「未保存」。
+    has_credential: bool,
     error: Option<String>,
 }
 
@@ -466,6 +533,17 @@ impl EditForm {
                         Value::Null => String::new(),
                         other => other.to_string(),
                     };
+                    // 旧配置里没写枚举字段时，回退到 schema 默认值（再不行取首项），
+                    // 避免编辑表单里出现空白下拉框、让人以为没配。
+                    let text = if text.is_empty() && !field.enum_options.is_empty() {
+                        field
+                            .default_value
+                            .clone()
+                            .filter(|value| field.enum_options.contains(value))
+                            .unwrap_or_else(|| field.enum_options[0].clone())
+                    } else {
+                        text
+                    };
                     values.insert(field.name.clone(), text);
                 }
             }
@@ -478,11 +556,14 @@ impl EditForm {
             values,
             bools,
             secrets: HashMap::new(),
+            has_credential: item.has_credential,
             error: None,
         }
     }
 
     /// 组装 PATCH 体：`config` + 非空 `credentials`（空表示不改凭据）。
+    ///
+    /// 可选字段（非 required）留空时不下发：旧配置/默认值继续生效，不再被空串卡住。
     fn build(&self) -> std::result::Result<Value, String> {
         let mut config = serde_json::Map::new();
         for field in &self.fields {
@@ -503,7 +584,10 @@ impl EditForm {
                         .map(|text| text.trim())
                         .unwrap_or("");
                     if text.is_empty() {
-                        return Err(format!("{} 不能为空", field_label(&field.name)));
+                        if field.required && !field.locator {
+                            return Err(format!("{} 不能为空", field_label(&field.name)));
+                        }
+                        continue;
                     }
                     let number: serde_json::Number = text
                         .parse::<i64>()
@@ -517,6 +601,12 @@ impl EditForm {
                         .get(&field.name)
                         .map(|text| text.trim())
                         .unwrap_or("");
+                    if text.is_empty() {
+                        if field.required && !field.locator {
+                            return Err(format!("{} 不能为空", field_label(&field.name)));
+                        }
+                        continue;
+                    }
                     if !field.enum_options.is_empty()
                         && !field.enum_options.iter().any(|option| option == text)
                     {
@@ -525,9 +615,6 @@ impl EditForm {
                             field_label(&field.name),
                             field.enum_options.join(" / ")
                         ));
-                    }
-                    if text.is_empty() {
-                        return Err(format!("{} 不能为空", field_label(&field.name)));
                     }
                     config.insert(field.name.clone(), Value::String(text.to_owned()));
                 }
@@ -617,8 +704,22 @@ impl NewForm {
             values: self.values.clone(),
             bools: self.bools.clone(),
             secrets: self.secrets.clone(),
+            has_credential: false,
             error: None,
         };
+        // 新建时凭据必填字段不能为空（编辑已有源时留空表示沿用已保存值）。
+        for field in &self.fields {
+            if field.secret
+                && field.required
+                && self
+                    .secrets
+                    .get(&field.name)
+                    .map(|value| value.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                return Err(format!("{} 不能为空", field_label(&field.name)));
+            }
+        }
         let mut body = edit.build()?;
         body["id"] = Value::String(id.to_owned());
         body["kind"] = Value::String(self.kind.clone());
@@ -629,6 +730,14 @@ impl NewForm {
         }
         Ok(body)
     }
+}
+
+/// 数据源页操作反馈的语气：普通进度 / 成功 / 失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlashTone {
+    Info,
+    Ok,
+    Err,
 }
 
 /// 设置页一次点击产生的意图（闭包里只收集，闭包外统一执行）。
@@ -705,8 +814,8 @@ struct DetailForm {
     time: String,
     /// 空串 = 无分组。
     group_id: String,
-    /// 逗号/空格分隔的标签输入。
-    tags: String,
+    /// 新标签草稿；已有标签在抽屉里点选。
+    new_tag: String,
     /// 描述有改动但还没保存。
     desc_dirty: bool,
     /// 抽屉第一帧把焦点给标题输入框。
@@ -740,7 +849,7 @@ impl DetailForm {
             due,
             time,
             group_id: item.group_id.clone().unwrap_or_default(),
-            tags: item.tags.join(", "),
+            new_tag: String::new(),
             desc_dirty: false,
             focus_title: true,
         }
@@ -810,18 +919,16 @@ pub struct GuiApp {
     multi: BTreeSet<String>,
     /// 本帧列表的扁平顺序（⇧ 连续选与整批拖拽用；每帧渲染时写）。
     flat_order: Vec<String>,
-    /// 行内标签编辑是否作用于整个多选（`L` 在多选时置真）。
-    tag_batch: bool,
     /// 今日页完成时间线：今天分节是否展开全部（默认只显示前 10 条）。
     done_today_expanded: bool,
-    /// 今日页完成时间线：昨天分节是否展开。
-    done_yesterday_open: bool,
-    /// 今日页完成时间线：「更早」分节是否展开（默认折叠，展开后按本地日期分组列出）。
-    done_older_open: bool,
-    /// 多选批量条：`Some` = 正在输入要追加到整批的标签。
+    /// 多选批量条：`Some` = 标签挑选面板打开（内容是新建标签的草稿输入）。
     batch_tags: Option<String>,
-    /// 行内标签输入框的上帧矩形：点在这个矩形外就收起（Esc 之外的显式取消）。
+    /// 行内标签输入框的上帧矩形（和 `tag_edit_strip_rect` 一起判断「点在外面」）。
     tag_edit_rect: Option<Rect>,
+    /// 行内标签挑选条的上帧矩形。
+    tag_edit_strip_rect: Option<Rect>,
+    /// 本帧是否画到了正在编辑标签的那一行：编辑中的任务移进折叠组时据此自动收起。
+    tag_edit_seen: bool,
     /// 本会话已见过的收件箱 id：只对「刷出来的新消息」自动建待办，首帧不补历史。
     inbox_seen: Option<BTreeSet<String>>,
     /// 刚从「按时间排序」切回手动：把当前展示顺序整段写回 `task.reorder`，别跳回老顺序。
@@ -832,7 +939,7 @@ pub struct GuiApp {
     detail: Option<DetailForm>,
     /// 正在行内编辑标题的任务（与详情抽屉互斥）。
     title_edit: Option<TitleEdit>,
-    /// 正在行内编辑标签的任务（行尾「标签」按钮进入，空格分隔）。
+    /// 正在行内编辑标签的任务（行尾「标签」按钮进入；`text` 是新标签草稿）。
     tag_edit: Option<TitleEdit>,
     /// 待二次确认删除的集成 id（点「删除」先就地变「确认删除」，不弹模态）。
     confirm_delete: Option<String>,
@@ -849,6 +956,13 @@ pub struct GuiApp {
     sources: Vec<SourceItem>,
     /// 消息页左栏筛选（源 / 类型）。
     inbox_filter: InboxFilter,
+    /// 消息页顶部视图：全部 / 待分诊 / 已处理。
+    inbox_view: InboxView,
+    /// 用户是否手动切过消息页视图；没切过时按「有待分诊→待分诊，否则全部历史」自动选。
+    inbox_view_explicit: bool,
+    /// 回顾页：时间范围与搜索词（本地筛选 done_history）。
+    review_range: ReviewRange,
+    review_query: String,
     /// 刚点了分诊、等 serve 回包的消息 id（乐观隐藏，避免 2s 轮询空窗里重复点击）。
     triage_optimistic: Vec<(String, Instant)>,
     /// 内置集成模板（`/v1/integrations`，新建集成用）。
@@ -864,7 +978,10 @@ pub struct GuiApp {
     picking: bool,
     /// 正在展开图标选择网格的来源 id（CPUI 0.1.4 无浮层，用内嵌网格）。
     icon_picker_for: Option<String>,
-    source_message: Option<String>,
+    /// 数据源页操作反馈（拉取/保存/启停/删除）。
+    source_message: Option<(String, FlashTone)>,
+    /// 保存/创建请求在途：按钮显示 loading 并禁用，避免重复提交。
+    saving_source: bool,
     editing: Option<EditForm>,
     creating: Option<NewForm>,
     test_message: Option<(String, bool, String)>,
@@ -940,12 +1057,11 @@ impl GuiApp {
             selected: None,
             multi: BTreeSet::new(),
             flat_order: Vec::new(),
-            tag_batch: false,
             done_today_expanded: false,
-            done_yesterday_open: false,
-            done_older_open: false,
             batch_tags: None,
             tag_edit_rect: None,
+            tag_edit_strip_rect: None,
+            tag_edit_seen: false,
             inbox_seen: None,
             adopt_display_order: false,
             move_request: None,
@@ -960,6 +1076,10 @@ impl GuiApp {
             serve_settings: ServeSettings::default(),
             sources: Vec::new(),
             inbox_filter: InboxFilter::All,
+            inbox_view: InboxView::default(),
+            inbox_view_explicit: false,
+            review_range: ReviewRange::default(),
+            review_query: String::new(),
             triage_optimistic: Vec::new(),
             integrations: Vec::new(),
             common_schema: Value::Null,
@@ -969,6 +1089,7 @@ impl GuiApp {
             picking: false,
             icon_picker_for: None,
             source_message: None,
+            saving_source: false,
             editing: None,
             creating: None,
             test_message: None,
@@ -1004,7 +1125,8 @@ impl GuiApp {
     /// 无窗口渲染一帧到 PNG：给 agent/CI 看图，不打开窗口、不弹前台。
     ///
     /// 仅用于截图核对：数据由 `load_initial()` 同步拉取；`QS_UI_HEADLESS_DETAIL=1` 打开详情抽屉，
-    /// `QS_UI_HEADLESS_FLOAT=1` 画悬浮窗。返回 PNG 路径。
+    /// `QS_UI_HEADLESS_FLOAT=1` 画悬浮窗，`QS_UI_HEADLESS_TAG_EDIT=1` 展开行内标签挑选条。
+    /// 返回 PNG 路径。
     pub fn render_headless(
         path: &str,
         page: Page,
@@ -1086,6 +1208,21 @@ impl GuiApp {
                 app.batch_tags = Some(String::new());
             }
         }
+        // 截图核对用：QS_UI_HEADLESS_TAG_EDIT=1 打开第一条未完成任务的标签挑选条（或直接给任务 id）。
+        if let Ok(target) = std::env::var("QS_UI_HEADLESS_TAG_EDIT") {
+            let target = target.trim();
+            let first = app.snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .items
+                    .iter()
+                    .find(|item| (target == "1" && item.status != "done") || item.id == target)
+                    .cloned()
+            });
+            if let Some(item) = first {
+                app.selected = Some(item.id.clone());
+                app.begin_tag_edit(&item);
+            }
+        }
         if detail && let Some(item) = app.snapshot.as_ref().and_then(|s| s.items.first()).cloned() {
             app.selected = Some(item.id.clone());
             app.detail = Some(DetailForm::from_item(&item));
@@ -1131,7 +1268,11 @@ impl GuiApp {
         }
         self.reset_common_draft();
         self.executions = client.executions().ok();
-        self.inbox = client.inbox().ok();
+        // 消息页需要待分诊 + 已处理历史；旧 serve 不支持 history 时退回仅待分诊。
+        self.inbox = client
+            .inbox_history_limit(100)
+            .ok()
+            .or_else(|| client.inbox().ok());
         self.summary = client.summary_stats().ok();
         // 看板按本地日界取，和完成时间线同一口径（ADR-0028）。
         self.board = client
@@ -1302,9 +1443,23 @@ impl GuiApp {
             .unwrap_or(0)
     }
 
-    /// 今天完成的条数（本地日界）：优先用 90 天看板（带本地时区偏移），
-    /// 看板尚未加载时退回 7 天摘要（UTC 日界，仅首屏兜底）。
+    /// 今天完成的条数（本地日界）：和今日时间线/回顾页同口径，按任务的完成时刻数，
+    /// 避免 reopened→done 的多次完成事件把「今日已完成」算得比时间线多。
+    /// 完成历史尚未拉到（旧 serve 或首屏）时退回 90 天看板 / 7 天摘要兜底。
     fn done_today_count(&self) -> u64 {
+        let today = Date::today();
+        if let Some(snapshot) = self.snapshot.as_ref()
+            && (snapshot.done_total > 0 || !snapshot.done_history.is_empty())
+        {
+            return snapshot
+                .done_history
+                .iter()
+                .filter(|item| {
+                    done_local_time(item.completed_at.as_deref())
+                        .is_some_and(|(date, _)| date == today)
+                })
+                .count() as u64;
+        }
         self.board
             .as_ref()
             .and_then(|board| board.days.first())
@@ -1332,7 +1487,14 @@ impl GuiApp {
     }
 
     fn inbox_total(&self) -> usize {
-        self.inbox.as_ref().map(|inbox| inbox.total).unwrap_or(0)
+        self.inbox
+            .as_ref()
+            .map(|inbox| {
+                inbox
+                    .untriaged
+                    .unwrap_or_else(|| inbox.items.iter().filter(|item| !item.is_triaged()).count())
+            })
+            .unwrap_or(0)
     }
 
     /// 今日页焦点卡取第一条运行中的执行。
@@ -1396,7 +1558,8 @@ impl GuiApp {
                             Page::Today => self.today_page(ui),
                             Page::Executions => self.executions_page(ui),
                             Page::Inbox => self.inbox_page(ui),
-                            Page::Monitor => self.monitor_page(ui),
+                            Page::Review => self.review_page(ui),
+                            Page::Sources => self.sources_page(ui),
                             Page::Logs => {
                                 let intents = pages_trigger::logs_page(ui, &mut self.chain);
                                 for intent in intents {
@@ -1419,13 +1582,6 @@ impl GuiApp {
         let todo = self.todo_count();
         let executing = self.running_count();
         let inbox = self.inbox_total();
-        let errors = self
-            .chain
-            .data
-            .logs
-            .iter()
-            .filter(|log| log.level == "error")
-            .count();
         let trash = self.trash.total;
         ui.column()
             .w(theme::SIDEBAR_W)
@@ -1452,14 +1608,14 @@ impl GuiApp {
                         Some(executing),
                     ),
                     (Page::Inbox, IconName::Inbox, "消息", Some(inbox)),
-                    (Page::Monitor, IconName::Zap, "监控", None),
-                    (Page::Logs, IconName::History, "日志", Some(errors)),
+                    (Page::Review, IconName::History, "回顾", None),
                     (Page::Trash, IconName::Trash, "回收站", Some(trash)),
                 ];
                 for (page, icon, label, count) in pages {
                     let selected = self.page == page;
                     let response = ui_kit::nav_row(ui, icon, label, count, selected);
-                    if response.clicked() {
+                    if response.clicked() && !selected {
+                        self.detail = None;
                         self.page = page;
                     }
                 }
@@ -1470,9 +1626,16 @@ impl GuiApp {
                     .pb(6.0)
                     .px(10.0)
                     .children(|ui| ui_kit::section_label(ui, "系统"));
+                let selected = self.page == Page::Sources;
+                let response = ui_kit::nav_row(ui, IconName::Database, "数据源", None, selected);
+                if response.clicked() && !selected {
+                    self.detail = None;
+                    self.page = Page::Sources;
+                }
                 let selected = self.page == Page::Settings;
                 let response = ui_kit::nav_row(ui, IconName::Gear, "设置", None, selected);
-                if response.clicked() {
+                if response.clicked() && !selected {
+                    self.detail = None;
                     self.page = Page::Settings;
                 }
 
@@ -1654,7 +1817,7 @@ impl GuiApp {
                 inbox
                     .items
                     .iter()
-                    .filter(|item| !self.triage_hidden(&item.id))
+                    .filter(|item| !item.is_triaged() && !self.triage_hidden(&item.id))
                     .count()
             })
             .unwrap_or(0)
@@ -1669,7 +1832,7 @@ impl GuiApp {
                 inbox
                     .items
                     .iter()
-                    .filter(|item| !self.triage_hidden(&item.id))
+                    .filter(|item| !item.is_triaged() && !self.triage_hidden(&item.id))
                     .cloned()
                     .collect()
             })
@@ -1852,16 +2015,21 @@ impl GuiApp {
     }
 
     fn today_page(&mut self, ui: &mut Ui<'_>) {
-        // 行内标签输入：点在输入框外面就收起（Esc 之外的显式取消，不再挂着不消失）。
+        self.tag_edit_seen = false;
+        // 行内标签编辑：点在输入框/挑选条外面就收起（Esc 之外的显式取消，不再挂着不消失）。
         if self.tag_edit.is_some()
-            && let Some(rect) = self.tag_edit_rect
             && ui.input().pressed
             && let Some((x, y)) = ui.input().pointer
-            && !rect.contains(x, y)
+            && let Some(input_rect) = self.tag_edit_rect
         {
-            self.tag_edit = None;
-            self.tag_batch = false;
-            self.tag_edit_rect = None;
+            let in_strip = self
+                .tag_edit_strip_rect
+                .is_some_and(|rect| rect.contains(x, y));
+            if !input_rect.contains(x, y) && !in_strip {
+                self.tag_edit = None;
+                self.tag_edit_rect = None;
+                self.tag_edit_strip_rect = None;
+            }
         }
         let items = self.visible_items();
         // 已完成不再混在列表里：主列表只留未完成，完成项去底部时间线（ADR-0028）。
@@ -1991,7 +2159,6 @@ impl GuiApp {
                                 reordered = self.tag_groups(ui, &mut groups, drag, &mut actions);
                                 self.done_timeline(ui, &done_items, &mut actions);
                                 self.undo_strip(ui, &mut actions);
-                                self.today_board(ui);
                                 Self::page_foot(
                                     ui,
                                     &format!("今天已完成 {done_today} · 待办 {}", self.todo_count()),
@@ -2007,6 +2174,13 @@ impl GuiApp {
                     });
                 });
         });
+
+        // 编辑器所在的行没画出来（比如任务改完标签移进了折叠组）：自动收起，避免悬空状态。
+        if self.tag_edit.is_some() && !self.tag_edit_seen {
+            self.tag_edit = None;
+            self.tag_edit_rect = None;
+            self.tag_edit_strip_rect = None;
+        }
 
         // 行尾 ↑/↓：在所属分组里和上/下一行换位（按时间排序时按钮不出现）。
         if let Some((id, delta)) = self.move_request.take() {
@@ -2042,31 +2216,21 @@ impl GuiApp {
         }
     }
 
-    /// 今日页「已完成」时间线（ADR-0028）：今天分节默认前 10 条、可展开；昨天可折叠展开；
-    /// 更早默认折叠，展开后按本地日期分组列出（不再只剩一个跳数据页的入口）。
-    /// 完成时间按本地时区显示，不做事件计数。
+    /// 今日页「已完成」只保留今天；昨天及更早交给「回顾」页按天/周查看与搜索。
     fn done_timeline(&mut self, ui: &mut Ui<'_>, done: &[TaskItem], actions: &mut Vec<Action>) {
-        if done.is_empty() {
-            return;
-        }
         let today = Date::today();
-        let yesterday = today.add_days(-1);
-        let mut today_rows: Vec<&TaskItem> = Vec::new();
-        let mut yesterday_rows: Vec<&TaskItem> = Vec::new();
-        let mut older_rows: Vec<&TaskItem> = Vec::new();
-        for item in done {
-            match done_local_time(item.completed_at.as_deref()).map(|(date, _)| date) {
-                Some(date) if date == today => today_rows.push(item),
-                Some(date) if date == yesterday => yesterday_rows.push(item),
-                _ => older_rows.push(item),
-            }
-        }
-        if today_rows.is_empty() && yesterday_rows.is_empty() && older_rows.is_empty() {
+        let today_rows: Vec<&TaskItem> = done
+            .iter()
+            .filter(|item| {
+                done_local_time(item.completed_at.as_deref()).is_some_and(|(date, _)| date == today)
+            })
+            .collect();
+        let total = self.done_count();
+        if today_rows.is_empty() && total == 0 {
             return;
         }
         let mut toggle_today = false;
-        let mut toggle_yesterday = false;
-        let mut toggle_older = false;
+        let mut open_review = false;
         ui.container(Style::column().w_fill().pt(16.0).gap(1.0))
             .children(|ui| {
                 ui.container(Style::row().w_fill().h(1.0).bg(theme::line()));
@@ -2079,30 +2243,32 @@ impl GuiApp {
                     .gap(8.0)
                     .children(|ui| {
                         ui_kit::section_label(ui, "已完成");
-                        let mut hint = Vec::new();
-                        if !today_rows.is_empty() {
-                            hint.push(format!("今天 {}", today_rows.len()));
-                        }
-                        if !yesterday_rows.is_empty() {
-                            hint.push(format!("昨天 {}", yesterday_rows.len()));
-                        }
-                        if !older_rows.is_empty() {
-                            // 只报已加载条数；被 200 条单页上限截断时用 `N+` 提示还有更多。
-                            let truncated = self.snapshot.as_ref().is_some_and(|snapshot| {
-                                snapshot.done_total > snapshot.done_history.len()
-                            });
-                            hint.push(if truncated {
-                                format!("更早 {}+", older_rows.len())
-                            } else {
-                                format!("更早 {}", older_rows.len())
-                            });
-                        }
-                        ui.text(hint.join(" · "))
+                        ui.text(format!("今天 {} 条", today_rows.len()))
                             .text_size(10.5)
                             .text_color(theme::text3());
+                        ui.spacer();
+                        let (_, link) = ui
+                            .container(Style::row().h(22.0).px(6.0).rounded(5.0))
+                            .hover(|style| style.bg(theme::hover()))
+                            .children_with_response(|ui| {
+                                ui.text("查看全部回顾 →")
+                                    .text_size(10.5)
+                                    .text_color(theme::accent());
+                            });
+                        if link.hovered() {
+                            ui.set_cursor(cpui::CursorIcon::Pointer);
+                        }
+                        if link.clicked() {
+                            open_review = true;
+                        }
                     });
-                // 今天：默认 10 条，超出给「今天还有 N 条」。
-                if !today_rows.is_empty() {
+                if today_rows.is_empty() {
+                    ui.row().w_fill().px(8.0).py(10.0).children(|ui| {
+                        ui.text("今天还没有完成的任务；昨天与更早的完成记录在「回顾」里。")
+                            .text_size(11.5)
+                            .text_color(theme::text3());
+                    });
+                } else {
                     let head = done_day_head(
                         ui,
                         "今天",
@@ -2143,127 +2309,13 @@ impl GuiApp {
                         toggle_today = response.clicked();
                     }
                 }
-                // 昨天：默认折叠一行；点开按时间线列出。
-                if !yesterday_rows.is_empty() {
-                    if self.done_yesterday_open {
-                        let head = done_day_head(
-                            ui,
-                            "昨天",
-                            &iso_date(yesterday),
-                            yesterday_rows.len(),
-                            true,
-                        );
-                        if head.clicked() {
-                            toggle_yesterday = true;
-                        }
-                        for item in &yesterday_rows {
-                            done_history_row(ui, item, actions);
-                        }
-                    } else {
-                        let response = done_fold_row(
-                            ui,
-                            &format!(
-                                "昨天 · {} · {} 条",
-                                short_date(yesterday),
-                                yesterday_rows.len()
-                            ),
-                            false,
-                        );
-                        toggle_yesterday = response.clicked();
-                    }
-                }
-                // 更早：默认折叠；展开后就地按本地日期分组列全部已加载的完成项。
-                if !older_rows.is_empty() {
-                    let label = format!("更早 · {} 条", older_rows.len());
-                    let response = done_fold_row(ui, &label, self.done_older_open);
-                    if response.clicked() {
-                        toggle_older = true;
-                    }
-                    if self.done_older_open {
-                        for (date, rows) in older_done_groups(&older_rows) {
-                            match date {
-                                Some(date) => {
-                                    done_day_head(
-                                        ui,
-                                        weekday_label(date),
-                                        &iso_date(date),
-                                        rows.len(),
-                                        false,
-                                    );
-                                }
-                                None => {
-                                    ui.text("完成时间未知")
-                                        .text_size(10.5)
-                                        .text_color(theme::text3());
-                                }
-                            }
-                            for item in rows {
-                                done_history_row(ui, item, actions);
-                            }
-                        }
-                    }
-                }
             });
         if toggle_today {
             self.done_today_expanded = !self.done_today_expanded;
         }
-        if toggle_yesterday {
-            self.done_yesterday_open = !self.done_yesterday_open;
-        }
-        if toggle_older {
-            self.done_older_open = !self.done_older_open;
-        }
-    }
-
-    /// 今日页底部「轻看板」：4 个完成数 + 待办/超期，纯数字不画图；整条点击去数据页。
-    ///
-    /// 取数：`/v1/views/summary-stats?days=90`（UTC 日界，含同步自动完成）；空态不占高度。
-    fn today_board(&mut self, ui: &mut Ui<'_>) {
-        let Some(stats) = self.board.as_ref() else {
-            return;
-        };
-        let today = stats.days.first().map_or(0, |day| day.done);
-        let yesterday = stats.days.get(1).map_or(0, |day| day.done);
-        let week: u64 = stats.days.iter().take(7).map(|day| day.done).sum();
-        let quarter: u64 = stats.days.iter().map(|day| day.done).sum();
-        let (todo, overdue) = (stats.todo, stats.overdue);
-        let empty = today + yesterday + week + quarter == 0;
-        let mut open_monitor = false;
-        ui.container(Style::column().w_fill().pt(10.0).gap(6.0))
-            .children(|ui| {
-                ui.container(Style::row().w_fill().h(1.0).bg(theme::line()));
-                let (_, response) = ui
-                    .row()
-                    .w_fill()
-                    .px(6.0)
-                    .py(5.0)
-                    .rounded(6.0)
-                    .items_center()
-                    .gap(22.0)
-                    .hover(|style| style.bg(theme::hover()))
-                    .children_with_response(|ui| {
-                        if empty {
-                            ui.text("还没有完成记录，完成第一个任务后这里会出现统计")
-                                .text_size(11.5)
-                                .text_color(theme::text3());
-                            return;
-                        }
-                        board_stat(ui, "今日完成", &today.to_string());
-                        board_stat(ui, "昨日完成", &yesterday.to_string());
-                        board_stat(ui, "本周完成", &week.to_string());
-                        board_stat(ui, "本季完成", &quarter.to_string());
-                        ui.text(format!("待办 {todo} · 超期 {overdue}"))
-                            .text_size(11.0)
-                            .text_color(theme::text3());
-                    });
-                // 单条可点：整行进数据页看趋势；空态也可点（去数据页看说明）。
-                open_monitor = response.clicked();
-                if response.hovered() {
-                    ui.set_cursor(cpui::CursorIcon::Pointer);
-                }
-            });
-        if open_monitor {
-            self.page = Page::Monitor;
+        if open_review {
+            self.page = Page::Review;
+            self.detail = None;
         }
     }
 
@@ -2722,6 +2774,10 @@ impl GuiApp {
             self.multi.insert(id.to_owned());
         }
         self.selected = Some(id.to_owned());
+        // 选到只剩一条就收起批量标签面板，下次多选重新打开。
+        if self.multi.len() <= 1 {
+            self.batch_tags = None;
+        }
     }
 
     /// 常驻快速添加：一行输入，回车即建（不弹窗、不问截止；`#标签` 直接打标签）。
@@ -2795,6 +2851,10 @@ impl GuiApp {
         let drop_hover = self.drag_hover.as_deref() == Some(item.id.as_str());
         let editing = self
             .title_edit
+            .as_ref()
+            .is_some_and(|edit| edit.id == item.id);
+        let editing_tag = self
+            .tag_edit
             .as_ref()
             .is_some_and(|edit| edit.id == item.id);
         let bucket = due_bucket(item.due_at.as_deref(), Date::today());
@@ -2876,22 +2936,16 @@ impl GuiApp {
                         .truncate()
                         .double_clicked();
                 }
-                // 标签：默认显示前 3 个 chip；点标签图标进入行内编辑（空格分隔，# 可省）。
-                let batch = self.checked_ids().len();
+                // 标签：默认显示除主标签外的前 2 个 chip；点标签图标进入行内编辑。
                 if let Some(edit) = self.tag_edit.as_mut()
                     && edit.id == item.id
                 {
-                    // 多选时这批标签是「一起改」：第一个标签决定分组，其余是附加标签。
-                    let placeholder = if batch > 1 {
-                        format!("{batch} 条一起改：#主标签 #副标签")
-                    } else {
-                        "#标签".to_owned()
-                    };
+                    // 这里只收「新建标签」草稿；已有标签在下方挑选条里点选，立即落库。
                     let response = ui
                         .text_input(&mut edit.text)
                         .small()
-                        .w(if batch > 1 { 220.0 } else { 160.0 })
-                        .placeholder(&placeholder)
+                        .w(150.0)
+                        .placeholder("新建标签，回车添加")
                         .autofocus()
                         .response();
                     submit_tags |= response.submitted();
@@ -2946,6 +3000,37 @@ impl GuiApp {
                     actions.push(Action::Delete(item.id.clone()));
                 }
             });
+        // 行内标签挑选条：输入框下方展开已有标签；点 chip 立即落库，编辑器保留可连续点选。
+        // 任务改完标签可能换组/移进折叠组，所以每帧重新记矩形、并记「本帧画到过」。
+        if editing_tag {
+            self.tag_edit_seen = true;
+            let strip_rect = self.tag_picker_strip(ui, item, actions);
+            if self
+                .tag_edit
+                .as_ref()
+                .is_some_and(|edit| edit.id == item.id)
+            {
+                self.tag_edit_rect = tag_rect;
+                self.tag_edit_strip_rect = strip_rect;
+            } else {
+                self.tag_edit_rect = None;
+                self.tag_edit_strip_rect = None;
+            }
+        }
+        // 行内输入框回车：把新标签追加到当前任务（不覆盖已点的已有标签）。
+        let mut added_tags: Vec<String> = Vec::new();
+        if submit_tags && let Some(edit) = self.tag_edit.as_mut() {
+            added_tags = parse_tags_input(&edit.text);
+            edit.text.clear();
+        }
+        if !added_tags.is_empty() {
+            let tags = append_tags(&item.tags, &added_tags);
+            if tags != item.tags {
+                let patch = serde_json::json!({ "tags": tags });
+                let previous = serde_json::json!({ "tags": item.tags });
+                self.save_field(&item.id, patch, previous, actions);
+            }
+        }
         if start_edit {
             self.title_edit = Some(TitleEdit {
                 id: item.id.clone(),
@@ -2953,8 +3038,21 @@ impl GuiApp {
             });
             // 双击标题是「就地改名」，不再同时留着抽屉，避免两处输入框抢焦点。
             self.detail = None;
+            self.tag_edit = None;
+            self.tag_edit_rect = None;
+            self.tag_edit_strip_rect = None;
         } else if start_tag_edit {
-            self.begin_tag_edit(item);
+            if self.checked_ids().len() > 1 && self.is_checked(&item.id) {
+                // 多选时点行尾标签图标：打开批量条里的标签挑选面板。
+                self.batch_tags = Some(String::new());
+                self.tag_edit = None;
+                self.tag_edit_rect = None;
+                self.tag_edit_strip_rect = None;
+            } else {
+                self.multi.clear();
+                self.selected = Some(item.id.clone());
+                self.begin_tag_edit(item);
+            }
         } else if response.clicked() {
             // 普通点 = 单选并开详情；⌘ 点 = 切换多选；⇧ 点 = 锚点到这行整段选。
             let command = ui.input().command;
@@ -2966,32 +3064,9 @@ impl GuiApp {
             } else {
                 self.multi.clear();
                 self.selected = Some(item.id.clone());
+                self.batch_tags = None;
                 self.open_detail(item, actions);
             }
-        }
-        if submit_tags && let Some(edit) = self.tag_edit.take() {
-            let tags = parse_tags_input(&edit.text);
-            if self.tag_batch {
-                // 批量：把这一批标签套到所有选中的任务上（一次一行 diff，逐条发）。
-                self.tag_batch = false;
-                for target in self.batch_items() {
-                    if target.tags != tags {
-                        self.save_field(
-                            &target.id,
-                            serde_json::json!({ "tags": tags }),
-                            serde_json::json!({ "tags": target.tags }),
-                            actions,
-                        );
-                    }
-                }
-            } else if tags != item.tags {
-                let patch = serde_json::json!({ "tags": tags });
-                let previous = serde_json::json!({ "tags": item.tags });
-                self.save_field(&item.id, patch, previous, actions);
-            }
-        }
-        if let Some(rect) = tag_rect {
-            self.tag_edit_rect = Some(rect);
         }
         if submit_title && let Some(edit) = self.title_edit.take() {
             let title = edit.text.trim().to_owned();
@@ -3058,57 +3133,108 @@ impl GuiApp {
     }
 
     /// 单字段保存：先乐观合到本地快照，再交给后台；失败由 `Update::TaskFailed` 回滚。
-    /// 多选批量条：已选 N 条时出现，可一次给整批追加标签 / 批量完成 / 取消选择。
+    /// 多选批量条：已选 N 条时出现；标签面板可点选已有标签、输入新标签，另可整批完成/取消。
     fn batch_bar(&mut self, ui: &mut Ui<'_>, actions: &mut Vec<Action>) {
         let ids = self.checked_ids();
         if ids.len() <= 1 {
+            self.batch_tags = None;
             return;
         }
-        let mut start_tags = false;
-        let mut submit = false;
+        let selected = self.batch_items();
+        let candidates = self.tag_candidates(&[]);
+        let tags_open = self.batch_tags.is_some();
+        let mut toggle_tags = false;
+        let mut picked: Option<String> = None;
+        let mut add_new = false;
         let mut complete = false;
         let mut cancel = false;
         ui.container(
-            Style::row()
+            Style::column()
+                .w_fill()
+                .rounded(9.0)
+                .bg(theme::accent_weak()),
+        )
+        .children(|ui| {
+            ui.row()
                 .w_fill()
                 .h(40.0)
                 .px(10.0)
                 .gap(8.0)
                 .items_center()
-                .rounded(9.0)
-                .bg(theme::accent_weak()),
-        )
-        .children(|ui| {
-            ui.text(format!("已选 {} 条", ids.len()))
-                .text_size(12.0)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::accent());
+                .children(|ui| {
+                    ui.text(format!("已选 {} 条", ids.len()))
+                        .text_size(12.0)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent());
+                    if tags_open {
+                        ui.text("点已有标签即加/去掉 · 首个标签决定分组")
+                            .text_size(10.0)
+                            .text_color(theme::text3())
+                            .truncate();
+                    }
+                    ui.spacer();
+                    if ui
+                        .button(if tags_open { "收起标签" } else { "标签" })
+                        .small()
+                        .clicked()
+                    {
+                        toggle_tags = true;
+                    }
+                    if ui.button("标记完成").small().ghost().clicked() {
+                        complete = true;
+                    }
+                    if ui.button("取消").small().ghost().clicked() {
+                        cancel = true;
+                    }
+                });
             if let Some(buffer) = self.batch_tags.as_mut() {
-                let response = ui
-                    .text_input(buffer)
-                    .small()
-                    .w(260.0)
-                    .placeholder("输入标签，回车追加到整批（空格/逗号分隔）")
-                    .autofocus()
-                    .response();
-                submit = response.submitted();
-                ui.text("Esc 取消")
-                    .text_size(10.0)
-                    .text_color(theme::text3());
-            } else {
-                if ui.button("加标签").small().clicked() {
-                    start_tags = true;
-                }
-                if ui.button("完成").small().ghost().clicked() {
-                    complete = true;
-                }
-            }
-            if ui.button("取消").small().ghost().clicked() {
-                cancel = true;
+                ui.container(Style::column().w_fill().px(10.0).pb(10.0).gap(6.0))
+                    .children(|ui| {
+                        if candidates.is_empty() {
+                            ui.text("还没有已有标签，在下面输入新标签后回车。")
+                                .text_size(10.5)
+                                .text_color(theme::text3());
+                        } else {
+                            ui.flow().w_fill().gap(5.0).items_center().children(|ui| {
+                                for tag in &candidates {
+                                    let hit = selected
+                                        .iter()
+                                        .filter(|item| {
+                                            item.tags.iter().any(|existing| existing == tag)
+                                        })
+                                        .count();
+                                    let state = tag_pick_state(hit, selected.len());
+                                    if ui_kit::tag_pick_chip(ui, &short_tag(tag), state).clicked() {
+                                        picked = Some(tag.clone());
+                                    }
+                                }
+                            });
+                        }
+                        let response = ui
+                            .text_input(buffer)
+                            .small()
+                            .w(320.0)
+                            .placeholder("新建标签，回车追加到整批（空格/逗号分隔）")
+                            .autofocus()
+                            .response();
+                        add_new = response.submitted();
+                    });
             }
         });
-        if start_tags {
-            self.batch_tags = Some(String::new());
+        if toggle_tags {
+            self.batch_tags = if tags_open { None } else { Some(String::new()) };
+        } else if let Some(tag) = picked {
+            self.batch_toggle_tag(&selected, &tag, actions);
+        } else if add_new {
+            let raw = self
+                .batch_tags
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let added = parse_tags_input(&raw);
+            if !added.is_empty() {
+                self.batch_add_new_tags(&selected, &added, actions);
+            }
         }
         if cancel {
             self.batch_tags = None;
@@ -3123,34 +3249,157 @@ impl GuiApp {
             self.multi.clear();
             self.selected = None;
         }
-        if submit && let Some(raw) = self.batch_tags.take() {
-            let added = parse_tags_input(&raw);
-            if !added.is_empty() {
-                // 批量条是「追加标记」：保留每条原有标签，只补新标签（去重）。
-                for target in self.batch_items() {
-                    let tags = append_tags(&target.tags, &added);
-                    if tags != target.tags {
-                        self.save_field(
-                            &target.id,
-                            serde_json::json!({ "tags": tags }),
-                            serde_json::json!({ "tags": target.tags }),
-                            actions,
-                        );
-                    }
-                }
+    }
+
+    /// 批量点选一个已有标签：整批都有就全部去掉，否则全部补上（保留各自原有顺序）。
+    fn batch_toggle_tag(&mut self, selected: &[TaskItem], tag: &str, actions: &mut Vec<Action>) {
+        let all = !selected.is_empty()
+            && selected
+                .iter()
+                .all(|item| item.tags.iter().any(|existing| existing == tag));
+        for target in selected {
+            let tags = if all {
+                target
+                    .tags
+                    .iter()
+                    .filter(|existing| existing.as_str() != tag)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                append_tags(&target.tags, &[tag.to_owned()])
+            };
+            if tags != target.tags {
+                self.save_field(
+                    &target.id,
+                    serde_json::json!({ "tags": tags }),
+                    serde_json::json!({ "tags": target.tags }),
+                    actions,
+                );
             }
-            self.multi.clear();
-            self.selected = None;
         }
     }
 
-    /// 进入行内标签编辑：多选时这一批标签对整批生效（`L` / 行尾标签图标共用）。
+    /// 批量追加新标签（输入框回车）：保留每条原有标签，只补新标签去重。
+    fn batch_add_new_tags(
+        &mut self,
+        selected: &[TaskItem],
+        added: &[String],
+        actions: &mut Vec<Action>,
+    ) {
+        for target in selected {
+            let tags = append_tags(&target.tags, added);
+            if tags != target.tags {
+                self.save_field(
+                    &target.id,
+                    serde_json::json!({ "tags": tags }),
+                    serde_json::json!({ "tags": target.tags }),
+                    actions,
+                );
+            }
+        }
+    }
+
+    /// 行内标签挑选条：已有标签点选（首个带「主」标记）；返回整条矩形供「点外面收起」判定。
+    fn tag_picker_strip(
+        &mut self,
+        ui: &mut Ui<'_>,
+        item: &TaskItem,
+        actions: &mut Vec<Action>,
+    ) -> Option<Rect> {
+        let candidates = self.tag_candidates(&item.tags);
+        let mut picked: Option<String> = None;
+        let mut done = false;
+        let (_, strip) = ui
+            .container(Style::column().w_fill().px(8.0).pt(2.0).pb(8.0).gap(6.0))
+            .children_with_response(|ui| {
+                ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                    ui_kit::section_label(ui, "已有标签");
+                    ui.text("点一下加/去掉；首个标签决定分组")
+                        .text_size(10.0)
+                        .text_color(theme::text3());
+                    ui.spacer();
+                    if ui.button("完成").small().ghost().clicked() {
+                        done = true;
+                    }
+                });
+                if candidates.is_empty() {
+                    ui.text("还没有已有标签，在行内输入框键入新标签后回车即可创建。")
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                } else {
+                    ui.flow().w_fill().gap(5.0).items_center().children(|ui| {
+                        for tag in &candidates {
+                            let selected = item.tags.iter().any(|existing| existing == tag);
+                            let primary = item.tags.first().is_some_and(|first| first == tag);
+                            let label = if primary {
+                                format!("主 · {}", short_tag(tag))
+                            } else {
+                                short_tag(tag)
+                            };
+                            let state = if selected {
+                                ui_kit::TagPickState::On
+                            } else {
+                                ui_kit::TagPickState::Off
+                            };
+                            if ui_kit::tag_pick_chip(ui, &label, state).clicked() {
+                                picked = Some(tag.clone());
+                            }
+                        }
+                    });
+                }
+            });
+        if let Some(tag) = picked {
+            let previous = item.tags.clone();
+            let tags = toggle_tag(&previous, &tag);
+            if tags != previous {
+                self.save_field(
+                    &item.id,
+                    serde_json::json!({ "tags": tags }),
+                    serde_json::json!({ "tags": previous }),
+                    actions,
+                );
+            }
+        }
+        if done {
+            self.tag_edit = None;
+            self.tag_edit_rect = None;
+            self.tag_edit_strip_rect = None;
+            return None;
+        }
+        Some(strip.rect())
+    }
+
+    /// 标签挑选候选：当前标签按原顺序在前，其余按全库使用次数降序、同频按名字。
+    fn tag_candidates(&self, current: &[String]) -> Vec<String> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(snapshot) = &self.snapshot {
+            for item in &snapshot.items {
+                for tag in &item.tags {
+                    *counts.entry(tag.clone()).or_default() += 1;
+                }
+            }
+        }
+        let mut rest: Vec<(String, usize)> = counts.into_iter().collect();
+        rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut candidates: Vec<String> = current.to_vec();
+        for (tag, _) in rest {
+            if !candidates.contains(&tag) {
+                candidates.push(tag);
+            }
+        }
+        candidates
+    }
+
+    /// 进入行内标签编辑：输入框只收新标签草稿，已有标签在下方挑选条里点选。
     fn begin_tag_edit(&mut self, item: &TaskItem) {
         self.tag_edit = Some(TitleEdit {
             id: item.id.clone(),
-            text: item.tags.join(" "),
+            text: String::new(),
         });
-        self.tag_batch = self.checked_ids().len() > 1;
+        self.tag_edit_seen = true;
+        self.tag_edit_rect = None;
+        self.tag_edit_strip_rect = None;
+        self.batch_tags = None;
         self.detail = None;
     }
 
@@ -3244,8 +3493,8 @@ impl GuiApp {
             }
             if self.tag_edit.is_some() {
                 self.tag_edit = None;
-                self.tag_batch = false;
                 self.tag_edit_rect = None;
+                self.tag_edit_strip_rect = None;
                 return;
             }
             if self.title_edit.is_some() {
@@ -3394,6 +3643,7 @@ impl GuiApp {
             .and_then(|snapshot| snapshot.items.iter().find(|item| item.id == origin.id))
             .cloned()
             .unwrap_or_else(|| origin.clone());
+        let existing_tags = self.tag_candidates(&item.tags);
         let mut groups: Vec<(Option<String>, String)> = vec![(None, "无分组".to_owned())];
         if let Some(snapshot) = self.snapshot.as_ref() {
             for task in &snapshot.items {
@@ -3568,26 +3818,74 @@ impl GuiApp {
                             let previous = previous_patch(&form.origin, &patch);
                             saves.push((id.clone(), patch, previous));
                         }
-                        // 标签：逗号/空格分隔，回车保存。
-                        ui.text("标签").text_size(10.5).text_color(theme::text3());
-                        if ui
-                            .text_input(&mut form.tags)
-                            .small()
+                        // 标签：已有标签点选立即落库；新标签输入回车追加（首个标签决定分组）。
+                        ui.row()
                             .w_fill()
-                            .placeholder("逗号或空格分隔")
-                            .submitted()
-                        {
-                            let tags = parse_tags_input(&form.tags);
-                            let patch = serde_json::json!({ "tags": tags });
-                            let previous = previous_patch(&form.origin, &patch);
-                            saves.push((id.clone(), patch, previous));
-                        }
-                        if !form.tags.trim().is_empty() {
-                            ui.flow().w_fill().gap(5.0).children(|ui| {
-                                for tag in form.tags.split([',', '，', ' ']).filter(|t| !t.is_empty()) {
-                                    ui_kit::tag_chip(ui, &short_tag(tag));
+                            .items_center()
+                            .gap(6.0)
+                            .children(|ui| {
+                                ui.text("标签").text_size(10.5).text_color(theme::text3());
+                                ui.text("点选已有；首个决定分组")
+                                    .text_size(9.5)
+                                    .text_color(theme::text3());
+                            });
+                        let mut picked_tag: Option<String> = None;
+                        if existing_tags.is_empty() {
+                            ui.text("还没有标签，在下面输入新标签回车创建。")
+                                .text_size(10.5)
+                                .text_color(theme::text3());
+                        } else {
+                            ui.flow().w_fill().gap(5.0).items_center().children(|ui| {
+                                for tag in &existing_tags {
+                                    let selected =
+                                        item.tags.iter().any(|existing| existing == tag);
+                                    let primary =
+                                        item.tags.first().is_some_and(|first| first == tag);
+                                    let label = if primary {
+                                        format!("主 · {}", short_tag(tag))
+                                    } else {
+                                        short_tag(tag)
+                                    };
+                                    let state = if selected {
+                                        ui_kit::TagPickState::On
+                                    } else {
+                                        ui_kit::TagPickState::Off
+                                    };
+                                    if ui_kit::tag_pick_chip(ui, &label, state).clicked() {
+                                        picked_tag = Some(tag.clone());
+                                    }
                                 }
                             });
+                        }
+                        if let Some(tag) = picked_tag {
+                            let previous = item.tags.clone();
+                            let tags = toggle_tag(&previous, &tag);
+                            if tags != previous {
+                                form.origin.tags = tags.clone();
+                                let patch = serde_json::json!({ "tags": tags });
+                                let prev = serde_json::json!({ "tags": previous });
+                                saves.push((id.clone(), patch, prev));
+                            }
+                        }
+                        if ui
+                            .text_input(&mut form.new_tag)
+                            .small()
+                            .w_fill()
+                            .placeholder("新建标签，回车添加")
+                            .submitted()
+                        {
+                            let added = parse_tags_input(&form.new_tag);
+                            form.new_tag.clear();
+                            if !added.is_empty() {
+                                let previous = item.tags.clone();
+                                let tags = append_tags(&previous, &added);
+                                if tags != previous {
+                                    form.origin.tags = tags.clone();
+                                    let patch = serde_json::json!({ "tags": tags });
+                                    let prev = serde_json::json!({ "tags": previous });
+                                    saves.push((id.clone(), patch, prev));
+                                }
+                            }
                         }
                         // 描述：多行文本，失焦/保存按钮/⌘Enter 落库（这里用显式保存）。
                         ui.row()
@@ -3720,21 +4018,23 @@ impl GuiApp {
                         .h(34.0)
                         .px(2.0)
                         .items_center()
-                        .children(|ui| ui_kit::section_label(ui, "AI 建议"));
-                    for suggestion in ai_suggestions(overdue, inbox) {
-                        ui.row().w_fill().px(2.0).py(10.0).gap(7.0).children(|ui| {
-                            ui.text("AI")
-                                .text_size(9.5)
-                                .font_semibold()
-                                .text_color(theme::purple());
-                            ui.text(suggestion)
-                                .text_size(12.5)
+                        .children(|ui| ui_kit::section_label(ui, "今日已完成"));
+                    ui.row()
+                        .w_fill()
+                        .px(2.0)
+                        .pb(10.0)
+                        .gap(14.0)
+                        .items_center()
+                        .children(|ui| {
+                            ui_kit::dot(ui, theme::green(), 6.0);
+                            ui.text(format!("{done} 条"))
+                                .text_size(12.0)
                                 .text_color(theme::text2());
                         });
-                    }
                 });
             });
         if open_inbox {
+            self.detail = None;
             self.page = Page::Inbox;
         }
     }
@@ -4009,34 +4309,94 @@ impl GuiApp {
             .as_ref()
             .map(|snapshot| snapshot.items.clone())
             .unwrap_or_default();
-        let items: Vec<InboxItem> = all_items
+        let hidden_pending = all_items
             .iter()
+            .filter(|item| !item.is_triaged() && self.triage_hidden(&item.id))
+            .count();
+        // 计数优先用 serve 的 stats（不受 limit 截断），旧 serve / 默认视图回退本地数。
+        let pending_total = inbox
+            .as_ref()
+            .and_then(|snapshot| snapshot.untriaged)
+            .unwrap_or_else(|| all_items.iter().filter(|item| !item.is_triaged()).count())
+            .saturating_sub(hidden_pending);
+        let handled_total = inbox
+            .as_ref()
+            .and_then(|snapshot| snapshot.triaged)
+            .unwrap_or_else(|| all_items.iter().filter(|item| item.is_triaged()).count());
+        let all_total = pending_total + handled_total;
+        let source_count = self.sources.len();
+        let task_titles: HashMap<String, String> = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .items
+                    .iter()
+                    .map(|task| (task.id.clone(), task.title.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let source_meta: HashMap<String, (String, IconName)> = self
+            .sources
+            .iter()
+            .map(|source| {
+                (
+                    source.id.clone(),
+                    (
+                        source.name.clone(),
+                        resolved_source_icon(&self.settings, &source.id),
+                    ),
+                )
+            })
+            .collect();
+        // 没手动切过时：有待分诊就先进待分诊队列（处理完自动消失），否则直接看历史。
+        let mut view = self.inbox_view;
+        if !self.inbox_view_explicit {
+            view = if pending_total > 0 {
+                InboxView::Pending
+            } else {
+                InboxView::All
+            };
+        }
+        let visible: Vec<InboxItem> = all_items
+            .iter()
+            .filter(|item| match view {
+                InboxView::All => true,
+                InboxView::Pending => !item.is_triaged(),
+                InboxView::Handled => item.is_triaged(),
+            })
             .filter(|item| self.inbox_filter.accepts(item))
-            .filter(|item| !self.triage_hidden(&item.id))
+            .filter(|item| item.is_triaged() || !self.triage_hidden(&item.id))
             .cloned()
             .collect();
-        let total = inbox.as_ref().map(|snapshot| snapshot.total).unwrap_or(0);
-        let sources = self.sources.len();
-        let subtitle = if self.inbox_filter.is_all() {
-            format!("{total} 条未分诊 · 来自 {sources} 个源")
-        } else {
-            format!("当前筛选 {} 条 · 共 {total} 条未分诊", items.len())
-        };
+        let subtitle = format!(
+            "共 {all_total} 条 · 待分诊 {pending_total} · 已处理 {handled_total} · 来自 {source_count} 个源"
+        );
         let mut chain_actions: Vec<ChainIntent> = Vec::new();
-        // 分诊台默认选中第一条，详情栏直接可操作；试运行输入取第一条未分诊消息。
+        // 分诊台默认选中第一条，详情栏直接可操作；试运行输入取一条未分诊消息。
         if self
             .selected
             .as_deref()
-            .is_none_or(|id| !items.iter().any(|item| item.id == id))
-            && let Some(first) = items.first()
+            .is_none_or(|id| !visible.iter().any(|item| item.id == id))
+            && let Some(first) = visible.first()
         {
             self.selected = Some(first.id.clone());
         }
-        self.chain.dry_run_item = pages_trigger::first_untriaged(&items);
+        let pending_items: Vec<InboxItem> = all_items
+            .iter()
+            .filter(|item| !item.is_triaged())
+            .cloned()
+            .collect();
+        self.chain.dry_run_item = pages_trigger::first_untriaged(&pending_items);
         let selected = self
             .selected
             .clone()
-            .and_then(|id| items.iter().find(|item| item.id == id).cloned());
+            .and_then(|id| visible.iter().find(|item| item.id == id).cloned());
+        let view_title = match view {
+            InboxView::All => "全部消息",
+            InboxView::Pending => "待分诊",
+            InboxView::Handled => "已处理",
+        };
 
         ui.column()
             .w_fill()
@@ -4045,11 +4405,16 @@ impl GuiApp {
             .pb(18.0)
             .children(|ui| {
                 page_head(ui, "消息", &subtitle, |ui| {
+                    ui.segmented(&mut view).small().children(|group| {
+                        group.item(InboxView::All, format!("全部 {all_total}"));
+                        group.item(InboxView::Pending, format!("待分诊 {pending_total}"));
+                        group.item(InboxView::Handled, format!("已处理 {handled_total}"));
+                    });
                     if ui_kit::icon_button(ui, IconName::Refresh, "刷新").clicked() {
                         // 后台线程 2s 兜底刷新。
                     }
                 });
-                // 设计 A 的三栏：源 / 收件箱 / 详情；卡片撑满剩余高度，各栏内部滚动。
+                // 三栏：源 / 消息列表 / 详情；卡片撑满剩余高度，各栏内部滚动。
                 ui_kit::card(ui).w_fill().h_fill().children(|ui| {
                     ui.row().w_fill().h_fill().items_start().children(|ui| {
                         ui.scroll().w(152.0).h_fill().children(|ui| {
@@ -4091,12 +4456,16 @@ impl GuiApp {
                                             .1
                                             .clicked()
                                     };
-                                if pick_row(ui, "全部", total as u64, self.inbox_filter.is_all())
-                                {
+                                if pick_row(
+                                    ui,
+                                    "全部",
+                                    all_total as u64,
+                                    self.inbox_filter.is_all(),
+                                ) {
                                     self.inbox_filter = InboxFilter::All;
                                 }
                                 for source in &self.sources {
-                                    // 条目里的 source 是注册表 id（如 script:todoist）。
+                                    // 条目里的 source 是注册表 id（如 script:todoist）；左栏显示来源名称。
                                     let count = all_items
                                         .iter()
                                         .filter(|item| item.source == source.id)
@@ -4129,37 +4498,60 @@ impl GuiApp {
                         vertical_hairline(ui);
                         ui.scroll().w_fill().h_fill().children(|ui| {
                             ui.column().w_fill().children(|ui| {
-                                inbox_colhead(ui, "收件箱 · 按时间");
-                                if items.is_empty() {
-                                    ui_kit::empty_state(
-                                        ui,
-                                        IconName::Inbox,
-                                        "收件箱是空的",
-                                        "推送源的消息会先到这里，再分诊成待办。",
-                                    );
+                                let sort_label = match view {
+                                    InboxView::Pending => "按收到时间倒序",
+                                    InboxView::All | InboxView::Handled => "按处理时间倒序",
+                                };
+                                inbox_colhead(ui, &format!("{view_title} · {sort_label}"));
+                                if visible.is_empty() {
+                                    let (icon, title, hint) = match view {
+                                        InboxView::All => (
+                                            IconName::Inbox,
+                                            "还没有消息",
+                                            "推送源的消息会先到这里，再分诊成待办。",
+                                        ),
+                                        InboxView::Pending => (
+                                            IconName::Mail,
+                                            "没有待分诊消息",
+                                            "新消息会先汇总到这里；处理记录在「已处理」里。",
+                                        ),
+                                        InboxView::Handled => (
+                                            IconName::History,
+                                            "还没有处理记录",
+                                            "分诊过的消息会保留在这里，可回看来源与处理结果。",
+                                        ),
+                                    };
+                                    ui_kit::empty_state(ui, icon, title, hint);
                                     return;
                                 }
-                                for (index, item) in items.iter().enumerate() {
+                                for (index, item) in visible.iter().enumerate() {
                                     if index > 0 {
                                         ui_kit::hairline(ui);
                                     }
                                     let chosen = selected.as_ref().is_some_and(|s| s.id == item.id);
+                                    let (source_name, icon) = source_meta
+                                        .get(&item.source)
+                                        .cloned()
+                                        .unwrap_or_else(|| {
+                                            (
+                                                item.source.clone(),
+                                                ui_kit::source_icon(&item.source, None),
+                                            )
+                                        });
+                                    let (badge, badge_fg, badge_bg) = triage_badge(item);
                                     let (_, row) = ui
                                         .row()
                                         .w_fill()
-                                        .h(44.0)
+                                        .h(52.0)
                                         .px(14.0)
                                         .gap(10.0)
                                         .items_center()
                                         .when(chosen, |style| style.bg(theme::accent_weak()))
                                         .hover(|style| style.bg(theme::row_hover()))
                                         .children_with_response(|ui| {
-                                            ui.icon(ui_kit::source_icon(
-                                                &item.source,
-                                                self.settings.source_icon_name(&item.source),
-                                            ))
-                                            .size(13.0)
-                                            .text_color(ui_kit::source_tint(&item.source));
+                                            ui.icon(icon)
+                                                .size(13.0)
+                                                .text_color(ui_kit::source_tint(&item.source));
                                             let summary = item
                                                 .summary
                                                 .as_deref()
@@ -4169,6 +4561,7 @@ impl GuiApp {
                                             ui.column().w_fill().gap(2.0).children(|ui| {
                                                 ui.row().w_fill().items_center().gap(6.0).children(
                                                     |ui| {
+                                                        ui_kit::chip(ui, badge, badge_fg, badge_bg);
                                                         if let Some(external) = &item.external_id {
                                                             ui.text(format!("#{external}"))
                                                                 .text_size(11.0)
@@ -4177,7 +4570,8 @@ impl GuiApp {
                                                         ui.text(plain_text(&item.title))
                                                             .text_size(13.0)
                                                             .text_color(theme::text())
-                                                            .truncate();
+                                                            .truncate()
+                                                            .w_fill();
                                                     },
                                                 );
                                                 ui.text(summary)
@@ -4185,19 +4579,17 @@ impl GuiApp {
                                                     .text_color(theme::text3())
                                                     .truncate();
                                             });
-                                            ui.text(&item.source)
+                                            ui.text(source_name)
                                                 .text_size(11.0)
-                                                .text_color(theme::text3());
-                                            ui.text(
-                                                item.received_at
-                                                    .as_deref()
-                                                    .map(clock)
-                                                    .unwrap_or_default(),
-                                            )
-                                            .text_size(11.0)
-                                            .text_color(theme::text3())
-                                            .w(44.0)
-                                            .text_align(Align::End);
+                                                .text_color(theme::text3())
+                                                .w(76.0)
+                                                .truncate()
+                                                .text_align(Align::End);
+                                            ui.text(inbox_time_label(item))
+                                                .text_size(10.5)
+                                                .text_color(theme::text3())
+                                                .w(70.0)
+                                                .text_align(Align::End);
                                         });
                                     if row.clicked() {
                                         self.selected = Some(item.id.clone());
@@ -4206,7 +4598,7 @@ impl GuiApp {
                             });
                         });
                         vertical_hairline(ui);
-                        ui.scroll().w(280.0).h_fill().children(|ui| {
+                        ui.scroll().w(300.0).h_fill().children(|ui| {
                             ui.column().w_fill().children(|ui| {
                                 inbox_colhead(ui, "详情");
                                 ui.column()
@@ -4216,34 +4608,52 @@ impl GuiApp {
                                     .gap(10.0)
                                     .children(|ui| {
                                         if let Some(item) = &selected {
+                                            let (source_name, icon) = source_meta
+                                                .get(&item.source)
+                                                .cloned()
+                                                .unwrap_or_else(|| {
+                                                    (
+                                                        item.source.clone(),
+                                                        ui_kit::source_icon(&item.source, None),
+                                                    )
+                                                });
+                                            let (badge, badge_fg, badge_bg) = triage_badge(item);
                                             ui.text(plain_text(&item.title))
                                                 .text_size(13.0)
                                                 .font_semibold()
                                                 .text_color(theme::text());
-                                            ui.row().w_fill().gap(8.0).children(|ui| {
-                                                ui_kit::chip(
-                                                    ui,
-                                                    &item.source,
-                                                    theme::purple(),
-                                                    theme::purple_bg(),
-                                                );
-                                                if let Some(external) = &item.external_id {
-                                                    ui_kit::chip(
-                                                        ui,
-                                                        &format!("#{external}"),
-                                                        theme::accent(),
-                                                        theme::accent_weak(),
+                                            ui.row().w_fill().items_center().gap(8.0).children(
+                                                |ui| {
+                                                    ui.icon(icon).size(12.0).text_color(
+                                                        ui_kit::source_tint(&item.source),
                                                     );
-                                                }
-                                                ui.text(
-                                                    item.received_at
-                                                        .as_deref()
-                                                        .map(clock)
-                                                        .unwrap_or_default(),
-                                                )
-                                                .text_size(11.0)
+                                                    ui.text(&source_name)
+                                                        .text_size(11.0)
+                                                        .text_color(theme::text2());
+                                                    ui_kit::chip(ui, badge, badge_fg, badge_bg);
+                                                    if let Some(external) = &item.external_id {
+                                                        ui_kit::chip(
+                                                            ui,
+                                                            &format!("#{external}"),
+                                                            theme::accent(),
+                                                            theme::accent_weak(),
+                                                        );
+                                                    }
+                                                    if let Some(priority) = &item.priority {
+                                                        ui.text(format!("优先级 {priority}"))
+                                                            .text_size(10.5)
+                                                            .text_color(theme::text3());
+                                                    }
+                                                },
+                                            );
+                                            let time_label = if item.is_triaged() {
+                                                format!("处理于 {}", inbox_time_label(item))
+                                            } else {
+                                                format!("收到于 {}", inbox_time_label(item))
+                                            };
+                                            ui.text(time_label)
+                                                .text_size(10.5)
                                                 .text_color(theme::text3());
-                                            });
                                             let detail = item
                                                 .summary
                                                 .as_deref()
@@ -4255,16 +4665,58 @@ impl GuiApp {
                                                 .text_color(theme::text2());
                                             ui_kit::kv_row_flush(
                                                 ui,
-                                                "原文",
+                                                "链接",
                                                 item.url.as_deref().unwrap_or("—"),
                                                 false,
                                             );
-                                            ui_kit::hairline(ui);
-                                            chain_actions.extend(pages_trigger::triage_actions(
-                                                ui,
-                                                &mut self.chain,
-                                                item,
-                                            ));
+                                            if item.is_triaged() {
+                                                ui_kit::hairline(ui);
+                                                ui_kit::section_label(ui, "处理记录");
+                                                ui_kit::kv_row_flush(ui, "结果", badge, true);
+                                                if let Some(task_id) =
+                                                    item.triage_task_id.as_deref()
+                                                {
+                                                    let target = task_titles
+                                                        .get(task_id)
+                                                        .map(String::as_str)
+                                                        .unwrap_or(task_id);
+                                                    ui_kit::kv_row_flush(
+                                                        ui,
+                                                        "关联待办",
+                                                        target,
+                                                        false,
+                                                    );
+                                                }
+                                                if let Some(reason) = item.triage_reason.as_deref()
+                                                {
+                                                    ui_kit::kv_row_flush(ui, "原因", reason, false);
+                                                }
+                                                if let Some(note) = item.triage_note.as_deref()
+                                                    && !note.trim().is_empty()
+                                                {
+                                                    ui_kit::kv_row_flush(ui, "备注", note, false);
+                                                }
+                                                if let Some(actor) = item.triage_actor.as_deref() {
+                                                    ui_kit::kv_row_flush(
+                                                        ui,
+                                                        "处理人",
+                                                        actor,
+                                                        false,
+                                                    );
+                                                }
+                                                ui.text("已处理的消息保留在历史中，不会再次分诊。")
+                                                    .text_size(10.5)
+                                                    .text_color(theme::text3());
+                                            } else {
+                                                ui_kit::hairline(ui);
+                                                chain_actions.extend(
+                                                    pages_trigger::triage_actions(
+                                                        ui,
+                                                        &mut self.chain,
+                                                        item,
+                                                    ),
+                                                );
+                                            }
                                         } else {
                                             ui.text("选中一条消息查看详情。")
                                                 .text_size(12.0)
@@ -4276,6 +4728,10 @@ impl GuiApp {
                     });
                 });
             });
+        if view != self.inbox_view {
+            self.inbox_view = view;
+            self.inbox_view_explicit = true;
+        }
         for intent in chain_actions {
             if let ChainIntent::Triage { item_id, .. } = &intent {
                 self.mark_triage_optimistic(item_id);
@@ -4285,26 +4741,97 @@ impl GuiApp {
         }
     }
 
-    // ---------------------------------------------------------------- 监控
+    // ---------------------------------------------------------------- 回顾
 
-    fn monitor_page(&mut self, ui: &mut Ui<'_>) {
-        let todo = self.todo_count();
-        let done = self.done_count();
-        let running = self.running_count();
-        let inbox = self.inbox_total();
-        let enabled_sources = self.sources.iter().filter(|source| source.enabled).count();
-        let (today_created, today_done) = self
-            .summary
+    fn review_page(&mut self, ui: &mut Ui<'_>) {
+        let today = Date::today();
+        let monday = today.add_days(-(today.weekday() as i64));
+        let range = self.review_range;
+        let query = self.review_query.trim().to_lowercase();
+        let source_map: HashMap<String, (String, IconName)> = self
+            .sources
+            .iter()
+            .map(|source| {
+                (
+                    source.id.clone(),
+                    (
+                        source.name.clone(),
+                        resolved_source_icon(&self.settings, &source.id),
+                    ),
+                )
+            })
+            .collect();
+        let all_done: Vec<TaskItem> = self
+            .snapshot
             .as_ref()
-            .and_then(|summary| summary.days.first())
-            .map(|day| (day.created, day.done))
-            .unwrap_or((0, 0));
-        let days = self
-            .summary
-            .as_ref()
-            .map(|summary| summary.days.clone())
+            .map(|snapshot| snapshot.done_history.clone())
             .unwrap_or_default();
-
+        let total_done = self.done_count();
+        let truncated = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.done_total > snapshot.done_history.len());
+        let matches_range = |date: Date| match range {
+            ReviewRange::Today => date == today,
+            ReviewRange::Yesterday => date == today.add_days(-1),
+            ReviewRange::ThisWeek => date >= monday && date <= today,
+            ReviewRange::LastWeek => date >= monday.add_days(-7) && date < monday,
+            ReviewRange::ThisMonth => date.year() == today.year() && date.month() == today.month(),
+            ReviewRange::All => true,
+        };
+        let filtered: Vec<TaskItem> = all_done
+            .iter()
+            .filter(|item| {
+                let Some((date, _)) = done_local_time(item.completed_at.as_deref()) else {
+                    return range == ReviewRange::All;
+                };
+                if !matches_range(date) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let source_name = item
+                    .source_id
+                    .as_deref()
+                    .and_then(|id| source_map.get(id))
+                    .map(|(name, _)| name.as_str())
+                    .unwrap_or("");
+                let mut haystack = vec![
+                    item.title.to_lowercase(),
+                    item.description.clone().unwrap_or_default().to_lowercase(),
+                    item.external_id.clone().unwrap_or_default().to_lowercase(),
+                    source_name.to_lowercase(),
+                ];
+                haystack.extend(item.tags.iter().map(|tag| tag.to_lowercase()));
+                haystack.iter().any(|field| field.contains(&query))
+            })
+            .cloned()
+            .collect();
+        let mut day_groups: Vec<(Date, Vec<TaskItem>)> = Vec::new();
+        for item in filtered {
+            if let Some((date, _)) = done_local_time(item.completed_at.as_deref()) {
+                if let Some((_, rows)) = day_groups.iter_mut().find(|(day, _)| *day == date) {
+                    rows.push(item);
+                } else {
+                    day_groups.push((date, vec![item]));
+                }
+            }
+        }
+        day_groups.sort_by_key(|(day, _)| std::cmp::Reverse(*day));
+        let shown: usize = day_groups.iter().map(|(_, rows)| rows.len()).sum();
+        let subtitle = format!(
+            "{} · 共 {} 条已完成 · 当前 {} 条{}",
+            range.label(),
+            total_done,
+            shown,
+            if truncated {
+                "（页面只加载最近 200 条完成记录）"
+            } else {
+                ""
+            }
+        );
+        let mut actions: Vec<Action> = Vec::new();
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column()
                 .w_fill()
@@ -4312,151 +4839,126 @@ impl GuiApp {
                 .pb(24.0)
                 .gap(theme::SECTION_GAP)
                 .children(|ui| {
-                    let subtitle = format!(
-                        "{} 个源在线 · 今日新增 {today_created} · 今日完成 {today_done}",
-                        enabled_sources
-                    );
-                    page_head(ui, "监控", &subtitle, |ui| {
-                        ui.text("采样自 /v1/views/summary-stats")
-                            .text_size(11.5)
-                            .text_color(theme::text3());
-                    });
-
-                    // <940 宽：右栏落到主列下方，主列不被挤成窄缝。
-                    let wide = ui.window_size().0 >= theme::RAIL_MIN_WIDTH;
-                    ui.row().w_fill().gap(14.0).children(|ui| {
-                        kpi_card(ui, "待办", &todo.to_string(), "未完成待办");
-                        kpi_card(ui, "今日完成", &today_done.to_string(), "UTC 日界");
-                        kpi_card(ui, "执行中", &running.to_string(), "个运行中");
-                        kpi_card(ui, "待分诊", &inbox.to_string(), "条未分诊");
-                    });
-
+                    page_head(ui, "回顾", &subtitle, |_ui| {});
                     ui.row()
                         .w_fill()
                         .items_start()
                         .gap(theme::RAIL_GAP)
                         .children(|ui| {
-                            ui.column().w_fill().gap(theme::SECTION_GAP).children(|ui| {
+                            ui.column().w_fill().gap(10.0).children(|ui| {
                                 ui_kit::card(ui).children(|ui| {
-                                    ui_kit::card_head(ui, "近 7 日新增 / 完成");
                                     ui.row()
                                         .w_fill()
-                                        .px(16.0)
-                                        .pb(10.0)
-                                        .gap(14.0)
+                                        .px(14.0)
+                                        .py(10.0)
+                                        .gap(10.0)
+                                        .items_center()
                                         .children(|ui| {
-                                            legend(ui, theme::inset(), "新增");
-                                            legend(ui, theme::accent(), "完成");
-                                        });
-                                    ui.container(cpui::Style::row().w_fill().px(16.0).pb(16.0))
-                                        .children(|ui| trend_chart(ui, &days));
-                                });
-                                ui_kit::card(ui).children(|ui| {
-                                    ui_kit::card_head(ui, "源健康");
-                                    if self.sources.is_empty() {
-                                        ui.row().w_fill().px(16.0).pb(16.0).children(|ui| {
-                                            ui.text("还没有推送源")
-                                                .text_size(12.0)
-                                                .text_color(theme::text3());
-                                        });
-                                        return;
-                                    }
-                                    for (index, source) in self.sources.iter().enumerate() {
-                                        if index > 0 {
-                                            ui_kit::hairline(ui);
-                                        }
-                                        ui.row()
-                                            .w_fill()
-                                            .h(36.0)
-                                            .px(16.0)
-                                            .gap(10.0)
-                                            .items_center()
-                                            .children(|ui| {
-                                                ui_kit::dot(
-                                                    ui,
-                                                    if source.enabled {
-                                                        theme::green()
-                                                    } else {
-                                                        theme::orange()
-                                                    },
-                                                    6.0,
-                                                );
-                                                ui.text(&source.name)
-                                                    .text_size(12.5)
-                                                    .text_color(theme::text())
-                                                    .w_fill()
-                                                    .truncate();
-                                                ui.text(&source.id)
-                                                    .text_size(11.0)
-                                                    .mono()
-                                                    .text_color(theme::text3());
-                                                ui.text(if source.enabled {
-                                                    "启用"
-                                                } else {
-                                                    "停用"
-                                                })
+                                            ui.text("时间")
                                                 .text_size(11.0)
-                                                .text_color(theme::text2())
-                                                .w(36.0)
-                                                .text_align(Align::End);
-                                            });
-                                    }
+                                                .text_color(theme::text3());
+                                            ui.segmented(&mut self.review_range).small().children(
+                                                |group| {
+                                                    group.item(ReviewRange::Today, "今天");
+                                                    group.item(ReviewRange::Yesterday, "昨天");
+                                                    group.item(ReviewRange::ThisWeek, "本周");
+                                                    group.item(ReviewRange::LastWeek, "上周");
+                                                    group.item(ReviewRange::ThisMonth, "本月");
+                                                    group.item(ReviewRange::All, "全部");
+                                                },
+                                            );
+                                            ui.text_input(&mut self.review_query)
+                                                .placeholder("搜索标题、标签、备注、单号或来源…")
+                                                .w_fill();
+                                            if !self.review_query.is_empty()
+                                                && ui.button("清空").small().ghost().clicked()
+                                            {
+                                                self.review_query.clear();
+                                            }
+                                        });
                                 });
-                                if !wide {
-                                    self.monitor_rail(ui, &days, todo, done, true);
+                                if day_groups.is_empty() {
+                                    ui_kit::card(ui).children(|ui| {
+                                        ui_kit::empty_state(
+                                            ui,
+                                            IconName::History,
+                                            "这个范围里还没有完成记录",
+                                            "换个时间范围，或清空搜索词试试。",
+                                        );
+                                    });
+                                }
+                                for (date, rows) in &day_groups {
+                                    let date_text = format!(
+                                        "{} 月 {} 日 {}",
+                                        date.month(),
+                                        date.day(),
+                                        weekday_label(*date)
+                                    );
+                                    ui.row()
+                                        .w_fill()
+                                        .pt(6.0)
+                                        .px(4.0)
+                                        .items_center()
+                                        .gap(8.0)
+                                        .children(|ui| {
+                                            ui.text(&date_text)
+                                                .text_size(12.5)
+                                                .font_semibold()
+                                                .text_color(theme::text2());
+                                            ui_kit::chip(
+                                                ui,
+                                                &format!("{} 条", rows.len()),
+                                                theme::text2(),
+                                                theme::hover(),
+                                            );
+                                            if *date == today {
+                                                ui_kit::chip(
+                                                    ui,
+                                                    "今天",
+                                                    theme::accent(),
+                                                    theme::accent_weak(),
+                                                );
+                                            }
+                                        });
+                                    ui_kit::card(ui).children(|ui| {
+                                        for (index, item) in rows.iter().enumerate() {
+                                            if index > 0 {
+                                                ui_kit::hairline(ui);
+                                            }
+                                            let source = item
+                                                .source_id
+                                                .as_deref()
+                                                .and_then(|id| source_map.get(id));
+                                            let clicked = review_row(ui, item, source);
+                                            if clicked {
+                                                self.detail = Some(DetailForm::from_item(item));
+                                            }
+                                        }
+                                    });
                                 }
                             });
-                            if wide {
-                                self.monitor_rail(ui, &days, todo, done, false);
+                            if self.detail.is_some() {
+                                self.detail_panel(ui, &mut actions);
                             }
                         });
                 });
         });
-    }
-
-    /// 监控页右栏：窄窗时落在主列下方，宽度由调用方决定。
-    fn monitor_rail(
-        &mut self,
-        ui: &mut Ui<'_>,
-        days: &[DayStats],
-        todo: usize,
-        done: usize,
-        fill: bool,
-    ) {
-        let width = if fill {
-            Sizing::FILL
-        } else {
-            Sizing::Fixed(theme::RAIL_W)
-        };
-        ui.column().w(width).gap(theme::SECTION_GAP).children(|ui| {
-            ui_kit::card(ui).children(|ui| {
-                ui_kit::card_head(ui, "系统");
-                let rev = self.snapshot.as_ref().map(|s| s.rev).unwrap_or(0);
-                let fetched = self
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.fetched_at.clone())
-                    .unwrap_or_default();
-                ui_kit::kv_row(ui, "服务地址", &self.base_url, true);
-                ui_kit::kv_row(ui, "快照 rev", &rev.to_string(), false);
-                let fetched_label = if fetched.is_empty() {
-                    "—".to_owned()
-                } else {
-                    clock(&fetched)
-                };
-                ui_kit::kv_row(ui, "刷新于", &fetched_label, false);
-                ui_kit::kv_row(ui, "采样天数", &days.len().to_string(), false);
-                ui_kit::kv_row(ui, "待办", &todo.to_string(), false);
-                ui_kit::kv_row(ui, "已完成", &done.to_string(), false);
-                ui_kit::kv_row(ui, "主题", theme_label(self.settings.theme), false);
-            });
-        });
+        for action in actions {
+            self.send(action);
+        }
     }
 
     // ---------------------------------------------------------------- 设置
 
     fn settings_page(&mut self, ui: &mut Ui<'_>) {
-        let mut intents: Vec<Intent> = Vec::new();
+        // 兼容旧审计/旧入口：设置页指定集成段（或正在编辑/新建数据源）时渲染数据源内容。
+        let section = self.settings_section_filter();
+        let focusing = self.picking || self.creating.is_some() || self.editing.is_some();
+        if settings_shows_sources(section.as_deref(), focusing) {
+            self.sources_page_view(ui, true);
+            return;
+        }
+        let intents: Vec<Intent> = Vec::new();
         let mut chain_intents: Vec<ChainIntent> = Vec::new();
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column()
@@ -4464,13 +4966,13 @@ impl GuiApp {
                 .px(theme::PAD_X)
                 .pb(24.0)
                 .children(|ui| {
-                    page_head(ui, "设置", "数据源、维度、通知与 API", |_ui| {});
+                    page_head(ui, "设置", "通用、通知与悬浮窗、触发器与 API", |_ui| {});
                     // <940 宽：右栏落到左栏下方，避免主内容被挤成一条窄缝。
                     let narrow = ui.window_size().0 < theme::RAIL_MIN_WIDTH;
                     let gap = if narrow { 16.0 } else { theme::RAIL_GAP };
                     ui.row().w_fill().items_start().gap(gap).children(|ui| {
                         ui.column().w_fill().gap(theme::SECTION_GAP).children(|ui| {
-                            self.settings_left(ui, &mut intents, &mut chain_intents);
+                            self.settings_left(ui, &mut chain_intents);
                             if narrow {
                                 self.settings_right(ui);
                             }
@@ -4484,12 +4986,18 @@ impl GuiApp {
                     });
                 });
         });
+        self.handle_settings_intents(intents, chain_intents);
+    }
 
+    /// 数据源/设置两页共用的意图落地（闭包里只收集，这里统一改状态或发请求）。
+    fn handle_settings_intents(&mut self, intents: Vec<Intent>, chain_intents: Vec<ChainIntent>) {
         for intent in intents {
             match intent {
                 Intent::SaveEdit(form) => match form.build() {
                     Ok(body) => {
                         let id = form.id.clone();
+                        self.saving_source = true;
+                        self.source_message = Some((format!("正在保存 {id}…"), FlashTone::Info));
                         self.send(Action::SaveSource { id: Some(id), body });
                     }
                     Err(error) => {
@@ -4498,30 +5006,50 @@ impl GuiApp {
                         }
                     }
                 },
-                Intent::CancelEdit => self.editing = None,
+                Intent::CancelEdit => {
+                    self.editing = None;
+                    self.saving_source = false;
+                }
                 Intent::Test(id) => self.send(Action::TestSource(id)),
                 Intent::Toggle(id, enabled) => self.send(Action::ToggleSource { id, enabled }),
-                Intent::PickStart => self.picking = true,
+                Intent::PickStart => {
+                    self.picking = true;
+                    self.confirm_delete = None;
+                    self.icon_picker_for = None;
+                    self.source_message = None;
+                }
                 Intent::PickTemplate(template) => {
                     self.creating = Some(NewForm::from_template(&template));
                     self.picking = false;
+                    self.source_message = None;
                 }
                 Intent::Poll(id) => {
-                    self.source_message = Some(format!("正在拉取 {id}…"));
+                    self.source_message = Some((format!("正在拉取 {id}…"), FlashTone::Info));
                     self.send(Action::Poll(id));
                 }
                 Intent::DeleteSource(id) => {
                     self.confirm_delete = None;
-                    self.source_message = Some(format!("正在删除 {id}…"));
+                    self.source_message = Some((format!("正在删除 {id}…"), FlashTone::Info));
                     self.send(Action::DeleteSource(id));
                 }
                 Intent::SaveSettings(seconds) => self.send(Action::SaveSettings(seconds)),
                 Intent::SaveCommon(patch) => self.send(Action::SaveCommon(patch)),
                 Intent::Create(form) => match form.build() {
-                    Ok(body) => self.send(Action::CreateSource {
-                        body,
-                        poll: !form.push_only,
-                    }),
+                    Ok(body) => {
+                        self.saving_source = true;
+                        self.source_message = Some((
+                            if form.push_only {
+                                "正在创建…".to_owned()
+                            } else {
+                                "正在创建并拉取…".to_owned()
+                            },
+                            FlashTone::Info,
+                        ));
+                        self.send(Action::CreateSource {
+                            body,
+                            poll: !form.push_only,
+                        });
+                    }
                     Err(error) => {
                         if let Some(creating) = self.creating.as_mut() {
                             creating.error = Some(error);
@@ -4531,6 +5059,7 @@ impl GuiApp {
                 Intent::CancelCreate => {
                     self.creating = None;
                     self.picking = false;
+                    self.saving_source = false;
                 }
             }
         }
@@ -4617,41 +5146,121 @@ impl GuiApp {
             .filter(|value| !value.is_empty())
     }
 
-    /// 设置左栏：通用三段 + 集成设置（编辑集成时只留集成表单）。
-    fn settings_left(
-        &mut self,
-        ui: &mut Ui<'_>,
-        intents: &mut Vec<Intent>,
-        chain_intents: &mut Vec<ChainIntent>,
-    ) {
+    /// 数据源顶层页：自动拉取 / 集成源列表与编辑 / 通用配置。
+    fn sources_page(&mut self, ui: &mut Ui<'_>) {
+        self.sources_page_view(ui, false);
+    }
+
+    /// 数据源页主体。`compat` = 从设置页旧入口（审计/旧导航）进来：页头/分段沿用设置页文案。
+    fn sources_page_view(&mut self, ui: &mut Ui<'_>, compat: bool) {
+        let mut intents: Vec<Intent> = Vec::new();
+        let mut chain_intents: Vec<ChainIntent> = Vec::new();
+        let focusing = self.picking || self.creating.is_some() || self.editing.is_some();
         let section = self.settings_section_filter();
         if section.as_deref() == Some("triggers") {
-            settings_section(ui, "触发器", |ui| {
-                chain_intents.extend(pages_trigger::triggers_section(ui, &mut self.chain));
+            // 兼容 QS_UI_HEADLESS_SECTION=triggers：只画触发器段。
+            ui.scroll().w_fill().h_fill().children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .px(theme::PAD_X)
+                    .pb(24.0)
+                    .children(|ui| {
+                        page_head(ui, "设置", "通用、通知与悬浮窗、触发器与 API", |_ui| {});
+                        settings_section(ui, "触发器", |ui| {
+                            chain_intents
+                                .extend(pages_trigger::triggers_section(ui, &mut self.chain));
+                        });
+                    });
             });
+            self.handle_settings_intents(intents, chain_intents);
             return;
         }
-        if section.as_deref() == Some("integrations") {
-            self.settings_integrations(ui, intents);
-            return;
-        }
-        let focusing = self.creating.is_some() || self.editing.is_some();
-        if !focusing {
-            self.settings_left_general(ui);
-        }
-        self.settings_integrations(ui, intents);
-        if !focusing {
-            settings_section(ui, "触发器", |ui| {
-                chain_intents.extend(pages_trigger::triggers_section(ui, &mut self.chain));
+        let compat = compat || section.as_deref() == Some("integrations");
+        let heading = if self.picking || self.creating.is_some() {
+            "新建数据源"
+        } else {
+            "编辑数据源"
+        };
+        ui.scroll().w_fill().h_fill().children(|ui| {
+            ui.column().w_fill().px(theme::PAD_X).pb(24.0).children(|ui| {
+                if compat {
+                    page_head(ui, "设置", "通用、通知与悬浮窗、触发器与 API", |ui| {
+                        if focusing {
+                            Self::back_to_list_button(ui, &mut intents);
+                        }
+                    });
+                } else {
+                    page_head(
+                        ui,
+                        "数据源",
+                        "接入禅道 / GitLab / GitHub / AWS PIF / WPS 等来源，管理凭据、自动拉取与去重",
+                        |ui| {
+                            if focusing {
+                                Self::back_to_list_button(ui, &mut intents);
+                            } else if ui
+                                .button("新建数据源")
+                                .icon(IconName::Plus)
+                                .small()
+                                .primary()
+                                .clicked()
+                            {
+                                intents.push(Intent::PickStart);
+                            }
+                        },
+                    );
+                }
+                if focusing {
+                    settings_section(ui, heading, |ui| {
+                        ui.column()
+                            .w_fill()
+                            .px(16.0)
+                            .py(14.0)
+                            .gap(12.0)
+                            .children(|ui| {
+                                if self.picking {
+                                    self.template_list(ui, &mut intents);
+                                } else if self.creating.is_some() {
+                                    self.create_form(ui, &mut intents);
+                                } else {
+                                    self.edit_form(ui, &mut intents);
+                                }
+                            });
+                    });
+                } else {
+                    self.sources_overview(ui, &mut intents, compat);
+                    self.source_section(ui, &mut intents, compat);
+                    self.common_config_section(ui, &mut intents);
+                }
             });
+        });
+        self.handle_settings_intents(intents, chain_intents);
+    }
+
+    /// 编辑/新建态的「返回列表」：关掉当前表单（不保存），回到数据源列表。
+    fn back_to_list_button(ui: &mut Ui<'_>, intents: &mut Vec<Intent>) {
+        if ui
+            .button("返回列表")
+            .icon(IconName::ArrowLeft)
+            .small()
+            .ghost()
+            .clicked()
+        {
+            intents.push(Intent::CancelEdit);
+            intents.push(Intent::CancelCreate);
         }
     }
 
-    /// 设置页「集成设置」分区（集成源列表 / 模板选择 / 新建 / 编辑表单）。
-    fn settings_integrations(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>) {
+    /// 数据源页概览：自动拉取间隔 + 凭据存储位置说明。
+    fn sources_overview(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>, compat: bool) {
         let mut interval = self.serve_settings.poll_interval_seconds;
         let last_poll = self.last_poll_label();
-        settings_section(ui, "集成设置", |ui| {
+        // 兼容模式沿用旧分段标题，旧审计脚本按「集成设置」识别。
+        let title = if compat {
+            "集成设置"
+        } else {
+            "拉取与同步"
+        };
+        settings_section(ui, title, |ui| {
             // 自动拉取：写 serve 设置（local.db），调度器热读，无需重启。
             settings_row(
                 ui,
@@ -4674,84 +5283,26 @@ impl GuiApp {
                     ui.select(&mut interval, &options).small().w(110.0);
                 },
             );
-            // 集成通用配置（ADR-0020）：脚本/解释器/超时集中在这里，单个源表单只渲染专有字段。
-            let common_fields = FieldSpec::parse(&self.common_schema);
-            if !common_fields.is_empty() {
-                ui_kit::hairline(ui);
-                let mut save_common = false;
-                ui.column()
-                    .w_fill()
-                    .px(16.0)
-                    .py(12.0)
-                    .gap(10.0)
-                    .children(|ui| {
-                        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
-                            ui_kit::section_label(ui, "通用配置");
-                            ui.text("所有源共享；单个源里显式配了就以源为准")
-                                .text_size(10.5)
-                                .text_color(theme::text3());
-                            ui.spacer();
-                            if ui.button("保存通用配置").small().primary().clicked() {
-                                save_common = true;
-                            }
-                        });
-                        // 布局：路径 / 脚本 / CLI 这类长值独占一行（否则单行输入框只能看到尾部），
-                        // 解释器、超时等短值两列并排。
-                        let mut rows: Vec<Vec<&FieldSpec>> = Vec::new();
-                        let mut pending: Vec<&FieldSpec> = Vec::new();
-                        for field in &common_fields {
-                            if is_wide_field(&field.name) {
-                                if !pending.is_empty() {
-                                    rows.push(std::mem::take(&mut pending));
-                                }
-                                rows.push(vec![field]);
-                            } else {
-                                pending.push(field);
-                                if pending.len() == 2 {
-                                    rows.push(std::mem::take(&mut pending));
-                                }
-                            }
-                        }
-                        if !pending.is_empty() {
-                            rows.push(pending);
-                        }
-                        for row in rows {
-                            ui.row().w_fill().gap(14.0).items_start().children(|ui| {
-                                for field in row {
-                                    ui.column().w_fill().gap(3.0).children(|ui| {
-                                        ui.text(&field.title)
-                                            .text_size(11.5)
-                                            .text_color(theme::text2());
-                                        let value = self
-                                            .common_draft
-                                            .entry(field.name.clone())
-                                            .or_default();
-                                        ui.text_input(value)
-                                            .placeholder("未配置（用默认值）")
-                                            .w_fill();
-                                        if !field.description.is_empty() {
-                                            ui.text(&field.description)
-                                                .text_size(10.0)
-                                                .text_color(theme::text3())
-                                                .truncate();
-                                        }
-                                    });
-                                }
-                            });
-                        }
-                        if let Some(error) = &self.common_error {
-                            ui.text(format_args!("保存失败：{error}"))
-                                .text_size(11.0)
-                                .text_color(theme::red());
-                        }
-                    });
-                if save_common && let Some(patch) = self.common_patch() {
-                    self.common_error = None;
-                    intents.push(Intent::SaveCommon(patch));
-                }
-            }
-            let busy = self.creating.is_some() || self.editing.is_some() || self.picking;
             ui_kit::hairline(ui);
+            cred_storage_row(ui);
+        });
+        if interval != self.serve_settings.poll_interval_seconds {
+            // 乐观更新：下一帧即显示新选项；PATCH 失败由全局错误条兜底。
+            self.serve_settings.poll_interval_seconds = interval;
+            intents.push(Intent::SaveSettings(interval));
+        }
+    }
+
+    /// 数据源卡片区（列表 / 空态 / 操作反馈 / 就地二次确认）。
+    ///
+    /// `compat`（设置页旧入口/审计）保留旧标题与「新建集成」按钮；数据源页只留页头主按钮。
+    fn source_section(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>, compat: bool) {
+        let title = if compat {
+            "集成源"
+        } else {
+            "数据源列表"
+        };
+        settings_section(ui, title, |ui| {
             // 卡头行保持卡片底色：之前铺页面底色，看起来像卡片断成两截。
             ui.container(
                 Style::row()
@@ -4762,17 +5313,23 @@ impl GuiApp {
                     .gap(8.0),
             )
             .children(|ui| {
-                ui_kit::section_label(ui, "集成源");
                 let enabled_count = self.sources.iter().filter(|source| source.enabled).count();
                 ui.text(format!(
-                    "{} 个 · {} 启用",
+                    "共 {} 个 · {} 个启用",
                     self.sources.len(),
                     enabled_count
                 ))
                 .text_size(11.0)
                 .text_color(theme::text3());
                 ui.spacer();
-                if !busy && ui.button("新建集成").small().primary().clicked() {
+                if compat
+                    && ui
+                        .button("新建集成")
+                        .icon(IconName::Plus)
+                        .small()
+                        .primary()
+                        .clicked()
+                {
                     intents.push(Intent::PickStart);
                 }
             });
@@ -4784,102 +5341,225 @@ impl GuiApp {
                 .pb(16.0)
                 .gap(8.0)
                 .children(|ui| {
-                    if let Some(message) = &self.source_message {
-                        ui.text(message).text_size(12.0).text_color(theme::text2());
+                    if let Some((message, tone)) = &self.source_message {
+                        let color = match tone {
+                            FlashTone::Info => theme::text2(),
+                            FlashTone::Ok => theme::green(),
+                            FlashTone::Err => theme::red(),
+                        };
+                        ui.row().w_fill().items_center().gap(6.0).children(|ui| {
+                            match tone {
+                                FlashTone::Ok => {
+                                    ui.icon(IconName::Check).size(12.0).text_color(color);
+                                }
+                                FlashTone::Err => {
+                                    ui.icon(IconName::Warning).size(12.0).text_color(color);
+                                }
+                                FlashTone::Info => {}
+                            }
+                            ui.text(message).text_size(11.5).text_color(color);
+                        });
                     }
-                    if self.picking {
-                        self.template_list(ui, intents);
-                    } else if self.creating.is_some() {
-                        self.create_form(ui, intents);
-                    } else if self.editing.is_some() {
-                        self.edit_form(ui, intents);
-                    } else {
-                        self.source_list(ui, intents);
+                    self.source_list(ui, intents);
+                });
+        });
+    }
+
+    /// 数据源页「通用配置」：脚本/解释器/超时集中在这里，单个源表单只渲染专有字段（ADR-0020）。
+    fn common_config_section(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>) {
+        let common_fields = FieldSpec::parse(&self.common_schema);
+        if common_fields.is_empty() {
+            return;
+        }
+        let mut save_common = false;
+        settings_section(ui, "通用配置", |ui| {
+            ui.column()
+                .w_fill()
+                .px(16.0)
+                .py(12.0)
+                .gap(10.0)
+                .children(|ui| {
+                    ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                        ui.text("所有数据源共享；单个源里显式配了就以源为准")
+                            .text_size(11.0)
+                            .text_color(theme::text3());
+                        ui.spacer();
+                        if ui.button("保存通用配置").small().primary().clicked() {
+                            save_common = true;
+                        }
+                    });
+                    // 布局：路径 / 脚本 / CLI 这类长值独占一行（否则单行输入框只能看到尾部），
+                    // 解释器、超时等短值两列并排。
+                    let mut rows: Vec<Vec<&FieldSpec>> = Vec::new();
+                    let mut pending: Vec<&FieldSpec> = Vec::new();
+                    for field in &common_fields {
+                        if is_wide_field(&field.name) {
+                            if !pending.is_empty() {
+                                rows.push(std::mem::take(&mut pending));
+                            }
+                            rows.push(vec![field]);
+                        } else {
+                            pending.push(field);
+                            if pending.len() == 2 {
+                                rows.push(std::mem::take(&mut pending));
+                            }
+                        }
+                    }
+                    if !pending.is_empty() {
+                        rows.push(pending);
+                    }
+                    for row in rows {
+                        ui.row().w_fill().gap(14.0).items_start().children(|ui| {
+                            for field in row {
+                                ui.column().w_fill().gap(3.0).children(|ui| {
+                                    ui.text(&field.title)
+                                        .text_size(11.5)
+                                        .text_color(theme::text2());
+                                    let value =
+                                        self.common_draft.entry(field.name.clone()).or_default();
+                                    ui.text_input(value)
+                                        .placeholder("未配置（用默认值）")
+                                        .w_fill();
+                                    if !field.description.is_empty() {
+                                        ui.text(&field.description)
+                                            .text_size(10.0)
+                                            .text_color(theme::text3())
+                                            .truncate();
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    if let Some(error) = &self.common_error {
+                        ui.text(format_args!("保存失败：{error}"))
+                            .text_size(11.0)
+                            .text_color(theme::red());
                     }
                 });
         });
-        if interval != self.serve_settings.poll_interval_seconds {
-            // 乐观更新：下一帧即显示新选项；PATCH 失败由全局错误条兜底。
-            self.serve_settings.poll_interval_seconds = interval;
-            intents.push(Intent::SaveSettings(interval));
+        if save_common && let Some(patch) = self.common_patch() {
+            self.common_error = None;
+            intents.push(Intent::SaveCommon(patch));
         }
     }
 
-    /// 模板选择：带图标的卡片列表（禅道/GitLab 可拉取，PIF/WPS 推送型）。
+    /// 设置左栏：通用三段 + 触发器（数据源在独立「数据源」页）。
+    fn settings_left(&mut self, ui: &mut Ui<'_>, chain_intents: &mut Vec<ChainIntent>) {
+        let section = self.settings_section_filter();
+        if section.as_deref() == Some("triggers") {
+            settings_section(ui, "触发器", |ui| {
+                chain_intents.extend(pages_trigger::triggers_section(ui, &mut self.chain));
+            });
+            return;
+        }
+        self.settings_left_general(ui);
+        settings_section(ui, "触发器", |ui| {
+            chain_intents.extend(pages_trigger::triggers_section(ui, &mut self.chain));
+        });
+    }
+
+    /// 模板选择：两列卡片（可拉取/推送型），点「使用」进新建表单。
     fn template_list(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>) {
-        ui.text("选择集成类型")
-            .text_size(13.0)
-            .font_semibold()
-            .text_color(theme::text());
-        ui.text("禅道 / GitLab 建好后可直接拉取；PIF / WPS 是推送型，要外部系统把条目推进来。")
+        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+            ui.text("选择数据源类型")
+                .text_size(13.0)
+                .font_semibold()
+                .text_color(theme::text());
+            ui.text("从模板开始，只填专有字段；建好后可再改")
+                .text_size(11.0)
+                .text_color(theme::text3());
+            ui.spacer();
+            if ui.button("取消").small().ghost().clicked() {
+                intents.push(Intent::CancelCreate);
+            }
+        });
+        ui.text("禅道 / GitLab / AWS PIF / WPS 建好后可直接拉取；标「推送型」的模板只接收外部系统推送。")
             .text_size(11.0)
             .text_color(theme::text3());
         if self.integrations.is_empty() {
             ui.text("服务端没有返回模板（确认 qs-serve 是新版本）。")
                 .text_size(11.5)
                 .text_color(theme::orange());
-            if ui.button("取消").small().ghost().clicked() {
-                intents.push(Intent::CancelCreate);
-            }
             return;
         }
         let templates = self.integrations.clone();
-        ui.container(Style::column().w_fill().gap(8.0))
-            .children(|ui| {
-                for template in &templates {
+        for row in templates.chunks(2) {
+            ui.row().w_fill().gap(10.0).items_start().children(|ui| {
+                for template in row {
                     let tint = ui_kit::source_tint(&template.kind);
                     let tint_bg = ui_kit::source_tint_bg(&template.kind);
                     let icon = ui_kit::source_icon(&template.kind, None);
                     let mut choose = false;
                     ui.container(
-                        Style::row()
+                        Style::column()
                             .w_fill()
                             .p(12.0)
-                            .gap(12.0)
-                            .items_center()
+                            .gap(8.0)
                             .rounded(10.0)
                             .bg(theme::surface())
                             .border(1.0, theme::line()),
                     )
                     .hover(|style| style.bg(theme::hover()))
                     .children(|ui| {
-                        ui.row()
-                            .w(36.0)
-                            .h(36.0)
-                            .rounded(9.0)
-                            .bg(tint_bg)
-                            .center()
-                            .children(|ui| {
-                                ui.icon(icon).size(18.0).text_color(tint);
+                        ui.row().w_fill().gap(10.0).items_center().children(|ui| {
+                            ui.row()
+                                .w(34.0)
+                                .h(34.0)
+                                .rounded(9.0)
+                                .bg(tint_bg)
+                                .center()
+                                .children(|ui| {
+                                    ui.icon(icon).size(17.0).text_color(tint);
+                                });
+                            ui.column().w_fill().gap(2.0).children(|ui| {
+                                ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                                    ui.text(&template.name)
+                                        .text_size(12.5)
+                                        .font_semibold()
+                                        .text_color(theme::text())
+                                        .truncate();
+                                    if template.push_only {
+                                        ui_kit::chip(
+                                            ui,
+                                            "推送型",
+                                            theme::orange(),
+                                            theme::orange_bg(),
+                                        );
+                                    } else {
+                                        ui_kit::chip(
+                                            ui,
+                                            "可拉取",
+                                            theme::green(),
+                                            theme::green_bg(),
+                                        );
+                                    }
+                                });
+                                ui.text(&template.description)
+                                    .text_size(11.0)
+                                    .text_color(theme::text3())
+                                    .truncate();
                             });
-                        ui.column().w_fill().gap(3.0).children(|ui| {
-                            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-                                ui.text(&template.name)
-                                    .text_size(12.5)
-                                    .font_semibold()
-                                    .text_color(theme::text());
-                                if template.push_only {
-                                    ui_kit::chip(ui, "推送型", theme::orange(), theme::orange_bg());
-                                } else {
-                                    ui_kit::chip(ui, "可拉取", theme::green(), theme::green_bg());
-                                }
-                            });
-                            ui.text(&template.description)
-                                .text_size(11.0)
+                        });
+                        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                            ui.text(&template.kind)
+                                .text_size(10.0)
                                 .text_color(theme::text3())
                                 .truncate();
+                            ui.spacer();
+                            if ui.button("使用").small().primary().clicked() {
+                                choose = true;
+                            }
                         });
-                        if ui.button("使用").small().primary().clicked() {
-                            choose = true;
-                        }
                     });
                     if choose {
                         intents.push(Intent::PickTemplate(template.clone()));
                     }
                 }
+                if row.len() == 1 {
+                    // 奇数个模板时右侧占位，保证列宽与上一行一致。
+                    ui.container(Style::column().w_fill()).children(|_ui| {});
+                }
             });
-        if ui.button("取消").small().ghost().clicked() {
-            intents.push(Intent::CancelCreate);
         }
     }
 
@@ -5036,7 +5716,7 @@ impl GuiApp {
         });
         settings_section(ui, "关于", |ui| {
             ui_kit::kv_row(ui, "qs-todo", env!("CARGO_PKG_VERSION"), true);
-            ui_kit::kv_row(ui, "CPUI", "0.1.4", false);
+            ui_kit::kv_row(ui, "CPUI", "0.3.0", false);
             ui_kit::kv_row(ui, "主题", "浅色 / 深色 / 跟随系统", false);
         });
         // 「数据」是只读信息，放右栏：左栏留给要操作的设置项，也把右栏的空白用起来。
@@ -5046,15 +5726,10 @@ impl GuiApp {
         });
     }
 
-    /// 集成源列表：每源一张卡片（图标可点换图标、状态/摘要/操作分层）。
+    /// 集成源列表：每源一张卡片（状态点 / 名称+类型+凭据 / 摘要+上次拉取 / 主次操作 / 启停）。
     fn source_list(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>) {
         if self.sources.is_empty() {
-            ui_kit::empty_state(
-                ui,
-                IconName::Plus,
-                "还没有集成",
-                "点「新建集成」加一个推送源。",
-            );
+            self.source_empty_state(ui, intents);
             return;
         }
         let sources = self.sources.clone();
@@ -5068,104 +5743,200 @@ impl GuiApp {
                 .unwrap_or_else(|| source.kind == "push");
             let has_adapter = template.is_some();
             let last_error = source_last_error(&source.status);
+            let last_poll = source_last_poll_label(&source.status);
+            let kind_label = template
+                .map(|template| template.name.clone())
+                .unwrap_or_else(|| source.kind.clone());
             let icon = resolved_source_icon(&self.settings, &source.id);
             let tint = ui_kit::source_tint(&source.id);
             let tint_bg = ui_kit::source_tint_bg(&source.id);
             let summary = config_summary(source);
             let picker_open = self.icon_picker_for.as_deref() == Some(source.id.as_str());
+            let confirming_delete = self.confirm_delete.as_deref() == Some(source.id.as_str());
             let mut toggle_picker = false;
             let mut editing = false;
             let mut ask_delete = false;
             let mut delete = false;
             let mut cancel_delete = false;
-            let confirming_delete = self.confirm_delete.as_deref() == Some(source.id.as_str());
-            // 一行放完：图标 / 名称+摘要 / 操作 / 启停开关。开关和操作并排，卡片高度只跟字号走。
+            let mut enabled = source.enabled;
+            let mut toggled = false;
+
             ui.container(
-                Style::row()
+                Style::column()
+                    .w_fill()
+                    .rounded(10.0)
+                    .bg(theme::surface())
+                    .border(1.0, theme::line()),
+            )
+            .children(|ui| {
+                ui.row()
                     .w_fill()
                     .p(12.0)
                     .gap(12.0)
                     .items_center()
-                    .bg(theme::surface())
-                    .border(1.0, theme::line())
-                    .rounded(10.0),
-            )
-            .children(|ui| {
-                // 图标：点击展开内嵌图标选择网格（CPUI 无弹层，网格展开在卡片下方）。
-                let (_, icon_response) = ui
-                    .row()
-                    .w(36.0)
-                    .h(36.0)
-                    .rounded(9.0)
-                    .bg(tint_bg)
-                    .center()
-                    .hover(|style| style.ring(1.0, tint))
-                    .children_with_response(|ui| {
-                        ui.icon(icon).size(18.0).text_color(tint);
+                    .children(|ui| {
+                        // 图标：点击展开内嵌图标选择网格（CPUI 无弹层，网格展开在卡片下方）。
+                        let (_, icon_response) = ui
+                            .row()
+                            .w(36.0)
+                            .h(36.0)
+                            .rounded(9.0)
+                            .bg(tint_bg)
+                            .center()
+                            .hover(|style| style.ring(1.0, tint))
+                            .children_with_response(|ui| {
+                                ui.icon(icon).size(18.0).text_color(tint);
+                            });
+                        if icon_response.clicked() {
+                            toggle_picker = true;
+                        }
+                        ui.column().w_fill().gap(4.0).children(|ui| {
+                            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                                let dot_color = if !source.enabled {
+                                    theme::text3()
+                                } else if last_error.is_some() {
+                                    theme::red()
+                                } else {
+                                    theme::green()
+                                };
+                                ui_kit::dot(ui, dot_color, 7.0);
+                                ui.text(&source.name)
+                                    .text_size(13.0)
+                                    .font_semibold()
+                                    .text_color(theme::text())
+                                    .truncate();
+                                ui_kit::chip(ui, &kind_label, theme::text2(), theme::hover());
+                                if needs_credential(source) {
+                                    if source.has_credential {
+                                        ui_kit::chip(
+                                            ui,
+                                            "凭据已保存",
+                                            theme::green(),
+                                            theme::green_bg(),
+                                        );
+                                    } else {
+                                        ui_kit::chip(
+                                            ui,
+                                            "凭据未配置",
+                                            theme::orange(),
+                                            theme::orange_bg(),
+                                        );
+                                    }
+                                }
+                                if !source.enabled {
+                                    ui_kit::chip(ui, "已停用", theme::text3(), theme::hover());
+                                }
+                            });
+                            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                                ui.text(&summary)
+                                    .text_size(11.0)
+                                    .text_color(theme::text3())
+                                    .truncate();
+                                ui.text("·").text_size(11.0).text_color(theme::text3());
+                                let poll = if last_poll == "—" {
+                                    "尚未拉取".to_owned()
+                                } else {
+                                    format!("上次拉取 {last_poll}")
+                                };
+                                ui.text(poll)
+                                    .text_size(11.0)
+                                    .text_color(theme::text3())
+                                    .truncate();
+                            });
+                            if let Some(error) = last_error {
+                                ui.row().w_fill().gap(5.0).items_center().children(|ui| {
+                                    ui.icon(IconName::Warning)
+                                        .size(11.0)
+                                        .text_color(theme::red());
+                                    ui.text(format!("上次失败：{error}"))
+                                        .text_size(11.0)
+                                        .text_color(theme::red())
+                                        .truncate();
+                                });
+                            }
+                        });
+                        // 操作区：编辑为主按钮，测试/拉取/删除用图标按钮减轻堆叠；删除就地二次确认。
+                        if confirming_delete {
+                            ui.row().gap(4.0).items_center().children(|ui| {
+                                if ui.button("确认删除").small().danger().clicked() {
+                                    delete = true;
+                                }
+                                if ui.button("取消").small().ghost().clicked() {
+                                    cancel_delete = true;
+                                }
+                            });
+                        } else {
+                            ui.row().gap(4.0).items_center().children(|ui| {
+                                // 只有注册了 adapter 的类型才有「测试连接」；纯 push/cron 源没有可测的适配器。
+                                if has_adapter
+                                    && ui_kit::icon_button(ui, IconName::Zap, "测试连接").clicked()
+                                {
+                                    intents.push(Intent::Test(source.id.clone()));
+                                }
+                                if has_adapter
+                                    && !push_only
+                                    && ui_kit::icon_button(ui, IconName::Refresh, "立即拉取")
+                                        .clicked()
+                                {
+                                    intents.push(Intent::Poll(source.id.clone()));
+                                }
+                                if ui
+                                    .button("编辑")
+                                    .icon(IconName::Edit)
+                                    .small()
+                                    .primary()
+                                    .clicked()
+                                {
+                                    editing = true;
+                                }
+                                if ui_kit::icon_button(ui, IconName::Trash, "删除这个数据源")
+                                    .clicked()
+                                {
+                                    ask_delete = true;
+                                }
+                            });
+                        }
+                        ui.switch(&mut enabled, "").tooltip("启用 / 停用这个数据源");
+                        if enabled != source.enabled {
+                            toggled = true;
+                        }
                     });
-                if icon_response.clicked() {
-                    toggle_picker = true;
+                if picker_open {
+                    ui.row().w_fill().px(12.0).pb(12.0).children(|ui| {
+                        self.icon_picker(ui, &source.id);
+                    });
                 }
-                ui.column().w_fill().gap(3.0).children(|ui| {
-                    ui.row().w_fill().gap(6.0).items_center().children(|ui| {
-                        if let Some(error) = last_error {
-                            ui.icon(IconName::Warning)
-                                .size(12.0)
-                                .text_color(theme::red())
-                                .tooltip(error);
-                        }
-                        ui.text(&source.name)
-                            .text_size(13.0)
-                            .font_semibold()
-                            .text_color(theme::text())
-                            .truncate();
-                        // 缺凭据是「要人去填」的警告，放名称行；摘要行留给内容。
-                        if needs_credential(source) && !source.has_credential {
-                            ui.text("缺凭据")
-                                .text_size(10.5)
-                                .text_color(theme::red())
-                                .truncate();
-                        }
-                    });
-                    ui.text(summary)
-                        .text_size(11.0)
-                        .text_color(theme::text3())
-                        .truncate();
-                });
-                ui.row().gap(2.0).items_center().children(|ui| {
-                    // 只有注册了 adapter 的类型才有「测试连接」；纯 push/cron 源没有可测的适配器。
-                    if has_adapter && ui_kit::icon_button(ui, IconName::Zap, "测试连接").clicked()
-                    {
-                        intents.push(Intent::Test(source.id.clone()));
-                    }
-                    if has_adapter
-                        && !push_only
-                        && ui_kit::icon_button(ui, IconName::Refresh, "立即拉取").clicked()
-                    {
-                        intents.push(Intent::Poll(source.id.clone()));
-                    }
-                    if ui_kit::icon_button(ui, IconName::Edit, "编辑配置").clicked() {
-                        editing = true;
-                    }
-                    // 删除：就地二次确认（不弹模态）；确认那一步留文字，避免误点。
-                    if confirming_delete {
-                        if ui.button("确认删除").small().danger().clicked() {
-                            delete = true;
-                        }
-                        if ui.button("取消").small().ghost().clicked() {
-                            cancel_delete = true;
-                        }
-                    } else if ui_kit::icon_button(ui, IconName::Trash, "删除这个集成").clicked()
-                    {
-                        ask_delete = true;
-                    }
-                });
-                let mut enabled = source.enabled;
-                ui.switch(&mut enabled, "").tooltip("启用 / 停用这个来源");
-                if enabled != source.enabled {
-                    intents.push(Intent::Toggle(source.id.clone(), enabled));
+                if let Some((id, ok, message)) = &self.test_message
+                    && id == &source.id
+                {
+                    let color = if *ok { theme::green() } else { theme::red() };
+                    ui.row()
+                        .w_fill()
+                        .px(12.0)
+                        .pb(10.0)
+                        .pl(60.0)
+                        .gap(5.0)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(if *ok {
+                                IconName::Check
+                            } else {
+                                IconName::Warning
+                            })
+                            .size(11.0)
+                            .text_color(color);
+                            ui.text(format!(
+                                "测试{}：{message}",
+                                if *ok { "通过" } else { "失败" }
+                            ))
+                            .text_size(11.0)
+                            .text_color(color);
+                        });
                 }
             });
+            if toggled {
+                intents.push(Intent::Toggle(source.id.clone(), enabled));
+            }
             if delete {
                 intents.push(Intent::DeleteSource(source.id.clone()));
             } else if ask_delete {
@@ -5183,20 +5954,52 @@ impl GuiApp {
                     Some(source.id.clone())
                 };
             }
-            if self.icon_picker_for.as_deref() == Some(source.id.as_str()) {
-                self.icon_picker(ui, &source.id);
-            }
-            if let Some((id, ok, message)) = &self.test_message
-                && id == &source.id
-            {
-                ui.text(format_args!(
-                    "{}：{message}",
-                    if *ok { "测试通过" } else { "测试失败" }
-                ))
-                .text_size(11.5)
-                .text_color(if *ok { theme::green() } else { theme::red() });
-            }
         }
+    }
+
+    /// 空态：没有数据源时给新建/模板入口与一句话说明。
+    fn source_empty_state(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>) {
+        ui.container(
+            Style::column()
+                .w_fill()
+                .py(28.0)
+                .gap(8.0)
+                .items_center(),
+        )
+        .children(|ui| {
+            ui.row()
+                .w(44.0)
+                .h(44.0)
+                .rounded(12.0)
+                .bg(theme::inset())
+                .center()
+                .children(|ui| {
+                    ui.icon(IconName::Database)
+                        .size(20.0)
+                        .text_color(theme::text3());
+                });
+            ui.text("还没有数据源")
+                .text_size(13.5)
+                .font_semibold()
+                .text_color(theme::text2());
+            ui.text("接入禅道 / GitLab / AWS PIF 等来源后，新条目会先进入消息待分诊，或直接进待办。")
+                .text_size(11.5)
+                .text_color(theme::text3());
+            ui.row().gap(8.0).pt(4.0).children(|ui| {
+                if ui
+                    .button("新建数据源")
+                    .icon(IconName::Plus)
+                    .small()
+                    .primary()
+                    .clicked()
+                {
+                    intents.push(Intent::PickStart);
+                }
+                if ui.button("从模板开始").small().ghost().clicked() {
+                    intents.push(Intent::PickStart);
+                }
+            });
+        });
     }
 
     /// 内嵌图标选择网格：CPUI 0.1.4 无弹层/下拉浮层能力，展开在来源卡片下方避免被窗口裁切。
@@ -5274,105 +6077,135 @@ impl GuiApp {
     }
 
     fn edit_form(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>) {
+        let saving = self.saving_source;
         let Some(edit) = self.editing.as_mut() else {
             return;
         };
-        let tint = ui_kit::source_tint(&edit.kind);
-        ui.row()
-            .w_fill()
-            .py(4.0)
-            .gap(10.0)
-            .items_center()
-            .children(|ui| {
-                ui.row()
-                    .w(34.0)
-                    .h(34.0)
-                    .rounded(9.0)
-                    .bg(ui_kit::source_tint_bg(&edit.kind))
-                    .center()
-                    .children(|ui| {
-                        ui.icon(ui_kit::source_icon(&edit.kind, None))
-                            .size(17.0)
-                            .text_color(tint);
-                    });
-                ui.column().w_fill().gap(2.0).children(|ui| {
-                    ui.row().gap(8.0).items_center().children(|ui| {
-                        ui.text(format!("编辑：{}", edit.id))
-                            .text_size(13.0)
-                            .font_semibold()
-                            .text_color(theme::text());
-                        let kind_label = self
-                            .integrations
-                            .iter()
-                            .find(|template| template.kind == edit.kind)
-                            .map(|template| template.name.clone())
-                            .unwrap_or_else(|| edit.kind.clone());
-                        ui_kit::chip(ui, &kind_label, theme::purple(), theme::purple_bg());
-                    });
-                    ui.text("配置字段里 * 为必填；留空凭据表示不改动已保存值。")
-                        .text_size(10.5)
-                        .text_color(theme::text3());
+        let source_id = edit.id.clone();
+        let kind = edit.kind.clone();
+        let kind_label = self
+            .integrations
+            .iter()
+            .find(|template| template.kind == edit.kind)
+            .map(|template| template.name.clone())
+            .unwrap_or_else(|| edit.kind.clone());
+        let push_only = self
+            .integrations
+            .iter()
+            .find(|template| template.kind == edit.kind)
+            .map(|template| template.push_only)
+            .unwrap_or(kind == "push");
+        let tint = ui_kit::source_tint(&kind);
+        ui.row().w_fill().gap(10.0).items_center().children(|ui| {
+            ui.row()
+                .w(34.0)
+                .h(34.0)
+                .rounded(9.0)
+                .bg(ui_kit::source_tint_bg(&kind))
+                .center()
+                .children(|ui| {
+                    ui.icon(ui_kit::source_icon(&kind, None))
+                        .size(17.0)
+                        .text_color(tint);
                 });
+            ui.column().w_fill().gap(2.0).children(|ui| {
+                ui.row().gap(8.0).items_center().children(|ui| {
+                    ui.text(format!("编辑：{}", edit.id))
+                        .text_size(13.0)
+                        .font_semibold()
+                        .text_color(theme::text());
+                    ui_kit::chip(ui, &kind_label, theme::purple(), theme::purple_bg());
+                    if push_only {
+                        ui_kit::chip(ui, "推送型", theme::orange(), theme::orange_bg());
+                    } else {
+                        ui_kit::chip(ui, "可拉取", theme::green(), theme::green_bg());
+                    }
+                });
+                ui.text("带 * 的为必填；凭据已保存的不会回显，留空表示保持不变。")
+                    .text_size(10.5)
+                    .text_color(theme::text3());
             });
-        ui.text_input(&mut edit.name).placeholder("名称").w_fill();
+        });
+        let has_credential = edit.has_credential;
         let fields = edit.fields.clone();
-        if fields.iter().any(|field| field.common) {
-            ui.text("脚本 / 解释器 / 超时在「集成通用配置」里统一设置；这里只填本源专有项。")
+
+        Self::form_group_head(ui, "基本信息", "名称可改；标识创建后不可修改");
+        Self::form_text_row(ui, "名称", true, |ui| {
+            ui.text_input(&mut edit.name)
+                .placeholder("显示名称，例如 禅道我的 Bug")
+                .w_fill();
+        });
+        Self::form_text_row(ui, "标识", false, |ui| {
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h(30.0)
+                    .px(10.0)
+                    .items_center()
+                    .rounded(7.0)
+                    .bg(theme::inset()),
+            )
+            .children(|ui| {
+                ui.text(&source_id)
+                    .text_size(12.0)
+                    .text_color(theme::text2())
+                    .truncate();
+            });
+            ui.text("本机凭据文件按此标识命名；创建后不可修改")
                 .text_size(10.5)
                 .text_color(theme::text3());
-        }
+        });
+
+        // 连接配置 / 凭据 / 本机环境：按 schema 分组渲染，x-common 字段不在这里出现。
         Self::schema_field_rows(
             ui,
             &fields,
             &mut edit.values,
             &mut edit.bools,
             &mut edit.secrets,
+            has_credential,
+            &source_id,
         );
-        if let Some(error) = &edit.error {
-            ui.text(format_args!("保存失败：{error}"))
-                .text_size(11.5)
-                .text_color(theme::red());
-        }
+
         // 本机偏好：只写 gui.json，不进服务端 config（上面那些字段才是服务端配置）。
-        let source_id = edit.id.clone();
-        ui_kit::hairline(ui);
-        ui.text("本机偏好（只存本机，不写服务端）")
-            .text_size(11.0)
-            .text_color(theme::text3());
-        // 新消息去向：从卡片挪到这里，卡片只留高频的启用/编辑，低频偏好进表单。
+        Self::form_group_head(ui, "本机行为", "只存本机 gui.json，不写服务端");
         let mut auto_todo = self.settings.auto_todo_for(Some(&source_id));
         let mut auto_change: Option<bool> = None;
-        settings_row(
+        if Self::form_switch_row(
             ui,
             "新消息直接进待办",
             "开：拉取/推送进来的新条目直接进待办；关：先进待分诊（默认关）",
-            true,
-            |ui| {
-                if ui.switch(&mut auto_todo, "").changed() {
-                    auto_change = Some(auto_todo);
-                }
-            },
-        );
+            &mut auto_todo,
+        ) {
+            auto_change = Some(auto_todo);
+        }
         let mut triage_today = self.settings.triage_today_for(Some(&source_id));
         let mut triage_change: Option<bool> = None;
-        settings_row(
+        if Self::form_switch_row(
             ui,
             "转待办带今日截止",
             "分诊「转今日」时默认给今天 18:00 的截止；关掉就只建任务、不设截止",
-            true,
-            |ui| {
-                if ui.switch(&mut triage_today, "").changed() {
-                    // 等 edit 的可变借用结束（保存按钮之后）再落盘。
-                    triage_change = Some(triage_today);
-                }
-            },
-        );
-        ui.row().w_fill().gap(8.0).children(|ui| {
-            if ui.button("保存").primary().small().clicked() {
+            &mut triage_today,
+        ) {
+            triage_change = Some(triage_today);
+        }
+
+        if let Some(error) = &edit.error {
+            Self::form_error_banner(ui, "保存失败", error);
+        }
+        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+            let save = ui.button("保存").primary().small();
+            let save = if saving { save.loading(true) } else { save };
+            if save.clicked() && !saving {
                 intents.push(Intent::SaveEdit(edit.clone()));
             }
-            if ui.button("取消").small().ghost().clicked() {
+            if ui.button("取消").small().ghost().clicked() && !saving {
                 intents.push(Intent::CancelEdit);
+            }
+            if saving {
+                ui.text("正在保存…")
+                    .text_size(11.0)
+                    .text_color(theme::text3());
             }
         });
         if let Some(value) = auto_change {
@@ -5385,42 +6218,257 @@ impl GuiApp {
         }
     }
 
-    /// 按 schema 渲染字段行：必填星号 + 字段说明；敏感字段进凭据、boolean 走 checkbox、enum 走 select。
+    /// 表单分组标题（左中文组名 + 右灰色说明）。
+    fn form_group_head(ui: &mut Ui<'_>, title: &str, note: &str) {
+        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+            ui.text(title)
+                .text_size(11.5)
+                .font_semibold()
+                .text_color(theme::text2());
+            if !note.is_empty() {
+                ui.text(note).text_size(10.5).text_color(theme::text3());
+            }
+        });
+    }
+
+    /// 表单通用行：左标签（固定 150px，可带必填星号），右控件列；<940 宽改为上下堆叠。
+    fn form_text_row(
+        ui: &mut Ui<'_>,
+        label: &str,
+        required: bool,
+        control: impl FnOnce(&mut Ui<'_>),
+    ) {
+        let narrow = ui.window_size().0 < 940.0;
+        if narrow {
+            ui.column().w_fill().gap(4.0).children(|ui| {
+                Self::form_label_row(ui, label, required);
+                control(ui);
+            });
+        } else {
+            ui.row().w_fill().gap(10.0).items_start().children(|ui| {
+                ui.row()
+                    .w(150.0)
+                    .h(30.0)
+                    .gap(4.0)
+                    .items_center()
+                    .children(|ui| {
+                        Self::form_label_row(ui, label, required);
+                    });
+                ui.column().w_fill().gap(3.0).children(|ui| {
+                    control(ui);
+                });
+            });
+        }
+    }
+
+    fn form_label_row(ui: &mut Ui<'_>, label: &str, required: bool) {
+        ui.text(label).text_size(12.0).text_color(theme::text2());
+        if required {
+            ui.text("*").text_size(11.0).text_color(theme::red());
+        }
+    }
+
+    /// 表单开关行：左侧标题、右侧开关 + 说明，和字段行左对齐。
+    fn form_switch_row(ui: &mut Ui<'_>, title: &str, hint: &str, value: &mut bool) -> bool {
+        let narrow = ui.window_size().0 < 940.0;
+        let mut changed = false;
+        if narrow {
+            ui.column().w_fill().gap(3.0).children(|ui| {
+                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                    ui.text(title).text_size(12.0).text_color(theme::text2());
+                    ui.spacer();
+                    changed = ui.switch(value, "").changed();
+                });
+                ui.text(hint).text_size(10.5).text_color(theme::text3());
+            });
+        } else {
+            ui.row().w_fill().gap(10.0).items_start().children(|ui| {
+                ui.row().w(150.0).h(30.0).items_center().children(|ui| {
+                    ui.text(title).text_size(12.0).text_color(theme::text2());
+                });
+                ui.row().w_fill().gap(10.0).items_center().children(|ui| {
+                    let mut toggle = *value;
+                    let response = ui.switch(&mut toggle, "");
+                    if response.changed() {
+                        *value = toggle;
+                        changed = true;
+                    }
+                    ui.text(hint).text_size(10.5).text_color(theme::text3());
+                });
+            });
+        }
+        changed
+    }
+
+    /// 表单错误提示条（红底 + 标题 + 具体原因，位置显眼但不弹窗）。
+    fn form_error_banner(ui: &mut Ui<'_>, title: &str, error: &str) {
+        ui.container(
+            Style::row()
+                .w_fill()
+                .p(10.0)
+                .gap(8.0)
+                .items_start()
+                .rounded(8.0)
+                .bg(theme::red_bg())
+                .border(1.0, theme::red()),
+        )
+        .children(|ui| {
+            ui.icon(IconName::Warning)
+                .size(14.0)
+                .text_color(theme::red());
+            ui.column().w_fill().gap(2.0).children(|ui| {
+                ui.text(title)
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(theme::red());
+                ui.text(error).text_size(11.0).text_color(theme::red());
+            });
+        });
+    }
+
+    /// 按 schema 渲染分组字段：连接配置 / 凭据 / 本机环境；`x-common` 不在这里渲染。
     ///
-    /// `x-common` 字段不在这里渲染（值在「集成通用配置」里统一设）；<940 宽时改单栏堆叠，
-    /// 避免 150px 标签 + 输入框把表单挤成一条细缝。
+    /// `credential_saved` = 该源已有已保存凭据（`has_credential`）；`source_id` 为空表示新建。
+    /// <940 宽时改单栏堆叠，避免 150px 标签 + 输入框把表单挤成一条细缝。
     fn schema_field_rows(
         ui: &mut Ui<'_>,
         fields: &[FieldSpec],
         values: &mut HashMap<String, String>,
         bools: &mut HashMap<String, bool>,
         secrets: &mut HashMap<String, String>,
+        credential_saved: bool,
+        source_id: &str,
     ) {
-        let narrow = ui.window_size().0 < 940.0;
-        for field in fields.iter().filter(|field| !field.common) {
-            if narrow {
-                ui.column().w_fill().gap(3.0).children(|ui| {
-                    Self::field_label_row(ui, field);
-                    Self::field_control(ui, field, values, bools, secrets);
-                    Self::field_hint(ui, field, 0.0);
-                });
-            } else {
-                ui.column().w_fill().gap(3.0).children(|ui| {
-                    ui.row().w_fill().gap(10.0).items_center().children(|ui| {
-                        ui.row().w(150.0).gap(4.0).items_center().children(|ui| {
-                            Self::field_label_row(ui, field);
-                        });
-                        Self::field_control(ui, field, values, bools, secrets);
-                    });
-                    // 说明缩进到输入框起点，形成「标签—输入—说明」三层；英文键也放这里。
-                    Self::field_hint(ui, field, 160.0);
-                });
+        let config: Vec<&FieldSpec> = fields
+            .iter()
+            .filter(|field| !field.common && !field.secret && !field.locator)
+            .collect();
+        let credentials: Vec<&FieldSpec> = fields
+            .iter()
+            .filter(|field| !field.common && field.secret)
+            .collect();
+        let locators: Vec<&FieldSpec> = fields
+            .iter()
+            .filter(|field| !field.common && field.locator)
+            .collect();
+        if !config.is_empty() {
+            Self::form_group_head(ui, "连接配置", "连接地址、范围等，写入服务端项目配置");
+            for field in config {
+                Self::schema_field_row(ui, field, values, bools, secrets, credential_saved);
+            }
+        }
+        if !credentials.is_empty() {
+            Self::form_group_head(ui, "凭据", "安全存储在本机，接口不回显原值");
+            Self::credential_info_box(ui, credential_saved, source_id);
+            for field in credentials {
+                Self::schema_field_row(ui, field, values, bools, secrets, credential_saved);
+            }
+        }
+        if !locators.is_empty() {
+            Self::form_group_head(
+                ui,
+                "本机环境",
+                "路径/解释器等只存本机 machine.json，不随配置同步；留空沿用当前值或默认值",
+            );
+            for field in locators {
+                Self::schema_field_row(ui, field, values, bools, secrets, credential_saved);
             }
         }
     }
 
-    /// 字段标签：中文名 + 必填星号 + 凭据 chip。
-    fn field_label_row(ui: &mut Ui<'_>, field: &FieldSpec) {
+    /// 单行字段：标签 + 控件 + 说明；<940 宽时单栏堆叠。
+    fn schema_field_row(
+        ui: &mut Ui<'_>,
+        field: &FieldSpec,
+        values: &mut HashMap<String, String>,
+        bools: &mut HashMap<String, bool>,
+        secrets: &mut HashMap<String, String>,
+        credential_saved: bool,
+    ) {
+        let narrow = ui.window_size().0 < 940.0;
+        if narrow {
+            ui.column().w_fill().gap(3.0).children(|ui| {
+                Self::field_label_row(ui, field, credential_saved);
+                Self::field_control(ui, field, values, bools, secrets, credential_saved);
+                Self::field_hint(ui, field, 0.0);
+            });
+        } else {
+            ui.column().w_fill().gap(3.0).children(|ui| {
+                ui.row().w_fill().gap(10.0).items_center().children(|ui| {
+                    ui.row().w(150.0).gap(4.0).items_center().children(|ui| {
+                        Self::field_label_row(ui, field, credential_saved);
+                    });
+                    Self::field_control(ui, field, values, bools, secrets, credential_saved);
+                });
+                // 说明缩进到输入框起点，形成「标签—输入—说明」三层；英文键也放这里。
+                Self::field_hint(ui, field, 160.0);
+            });
+        }
+    }
+
+    /// 凭据状态与存储位置说明（编辑/新建表单的「凭据」分组；`source_id` 为空表示新建）。
+    fn credential_info_box(ui: &mut Ui<'_>, credential_saved: bool, source_id: &str) {
+        let edit_mode = !source_id.is_empty();
+        ui.container(
+            Style::row()
+                .w_fill()
+                .p(10.0)
+                .gap(10.0)
+                .items_start()
+                .rounded(8.0)
+                .bg(theme::inset()),
+        )
+        .children(|ui| {
+            ui.icon(IconName::Lock).size(14.0).text_color(theme::text2());
+            ui.column().w_fill().gap(3.0).children(|ui| {
+                let title = if edit_mode && credential_saved {
+                    "凭据已安全保存，不回显明文"
+                } else if edit_mode {
+                    "尚未保存凭据"
+                } else {
+                    "保存后写入本机凭据文件"
+                };
+                ui.text(title)
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(theme::text2());
+                if edit_mode && credential_saved {
+                    ui.text("留空保持不变，填写则覆盖已保存值；输入框右侧眼睛可切换显示本次输入。")
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                    ui.text(format!("存储位置：{}", creds_file_display(source_id)))
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                    ui.text("本机明文 JSON 文件（权限 0600，仅当前用户可读）；不随配置导出或同步。旧版本/机器层凭据另存于 machine.json；暂不支持单独清除，覆盖填写即可轮换。")
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                } else if edit_mode {
+                    ui.text("填写后保存到本机凭据文件；接口只返回是否已保存，不回显原值。")
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                    ui.text(format!("存储位置：{}", creds_file_display(source_id)))
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                    ui.text("本机明文 JSON 文件（权限 0600，仅当前用户可读）；不随配置导出或同步。旧版本/机器层凭据（machine.json）不在本页回显。")
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                } else {
+                    ui.text("填写后保存到本机；保存后显示「已保存」，以后留空即保持不变。")
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                    ui.text(format!("存储位置：{}<来源ID>.json", creds_dir_display()))
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                    ui.text("本机明文 JSON 文件（权限 0600，仅当前用户可读）；接口不回显原值、不随配置导出或同步。")
+                        .text_size(10.5)
+                        .text_color(theme::text3());
+                }
+            });
+        });
+    }
+
+    /// 字段标签：中文名 + 必填星号 + 凭据状态 chip（已保存 / 未配置）。
+    fn field_label_row(ui: &mut Ui<'_>, field: &FieldSpec, credential_saved: bool) {
         ui.text(field_label(&field.name))
             .text_size(12.0)
             .text_color(theme::text2());
@@ -5428,23 +6476,35 @@ impl GuiApp {
             ui.text("*").text_size(11.0).text_color(theme::red());
         }
         if field.secret {
-            ui_kit::chip(ui, "凭据", theme::purple(), theme::purple_bg());
+            if credential_saved {
+                ui_kit::chip(ui, "已保存", theme::green(), theme::green_bg());
+            } else {
+                // 编辑一个尚未保存凭据的源，或新建源：都提示还没配置。
+                ui_kit::chip(ui, "未配置", theme::orange(), theme::orange_bg());
+            }
         }
     }
 
-    /// 字段输入控件：凭据走 password、boolean 走 checkbox、enum 走 select、其余 text_input。
+    /// 字段输入控件：凭据走 password + 眼睛切换、boolean 走 checkbox、enum 走 select、其余 text_input。
     fn field_control(
         ui: &mut Ui<'_>,
         field: &FieldSpec,
         values: &mut HashMap<String, String>,
         bools: &mut HashMap<String, bool>,
         secrets: &mut HashMap<String, String>,
+        credential_saved: bool,
     ) {
         if field.secret {
             let value = secrets.entry(field.name.clone()).or_default();
+            let placeholder = if credential_saved {
+                "已保存（留空表示不修改）"
+            } else {
+                "未保存，请输入凭据"
+            };
             ui.text_input(value)
-                .placeholder("留空表示不改已存凭据")
+                .placeholder(placeholder)
                 .password()
+                .revealable()
                 .w_fill();
         } else if field.kind == "boolean" {
             let value = bools.entry(field.name.clone()).or_insert(false);
@@ -5475,81 +6535,74 @@ impl GuiApp {
                 ui.text(hint).text_size(10.5).text_color(theme::text3());
             });
         }
-        if field.secret {
-            ui.row().w_fill().pl(indent).children(|ui| {
-                ui.text("只写入 credentials，不回显已保存值；留空表示保持原凭据。")
-                    .text_size(10.5)
-                    .text_color(theme::text3());
-            });
-        }
     }
 
     fn create_form(&mut self, ui: &mut Ui<'_>, intents: &mut Vec<Intent>) {
+        let saving = self.saving_source;
         let Some(form) = self.creating.as_mut() else {
             return;
         };
-        let tint = ui_kit::source_tint(&form.kind);
-        ui.row()
-            .w_fill()
-            .py(4.0)
-            .gap(10.0)
-            .items_center()
-            .children(|ui| {
-                ui.row()
-                    .w(34.0)
-                    .h(34.0)
-                    .rounded(9.0)
-                    .bg(ui_kit::source_tint_bg(&form.kind))
-                    .center()
-                    .children(|ui| {
-                        ui.icon(ui_kit::source_icon(&form.kind, None))
-                            .size(17.0)
-                            .text_color(tint);
-                    });
-                ui.column().w_fill().gap(2.0).children(|ui| {
-                    ui.row().gap(8.0).items_center().children(|ui| {
-                        // 类型名已在旁边的 chip 里，标题不再重复。
-                        ui.text("新建集成")
-                            .text_size(13.0)
-                            .font_semibold()
-                            .text_color(theme::text());
-                        let kind_label = self
-                            .integrations
-                            .iter()
-                            .find(|template| template.kind == form.kind)
-                            .map(|template| template.name.clone())
-                            .unwrap_or_else(|| form.kind.clone());
-                        ui_kit::chip(ui, &kind_label, theme::purple(), theme::purple_bg());
-                        if form.push_only {
-                            ui_kit::chip(ui, "推送型", theme::orange(), theme::orange_bg());
-                        } else {
-                            ui_kit::chip(ui, "可拉取", theme::green(), theme::green_bg());
-                        }
-                    });
-                    ui.text("配置字段里 * 为必填；留空凭据表示不写入。")
-                        .text_size(10.5)
-                        .text_color(theme::text3());
-                });
-            });
+        let kind = form.kind.clone();
+        let kind_label = self
+            .integrations
+            .iter()
+            .find(|template| template.kind == form.kind)
+            .map(|template| template.name.clone())
+            .unwrap_or_else(|| form.kind.clone());
+        let tint = ui_kit::source_tint(&kind);
         ui.row().w_fill().gap(10.0).items_center().children(|ui| {
-            ui.text("标识")
-                .text_size(12.0)
-                .text_color(theme::text2())
-                .w(150.0);
+            ui.row()
+                .w(34.0)
+                .h(34.0)
+                .rounded(9.0)
+                .bg(ui_kit::source_tint_bg(&kind))
+                .center()
+                .children(|ui| {
+                    ui.icon(ui_kit::source_icon(&kind, None))
+                        .size(17.0)
+                        .text_color(tint);
+                });
+            ui.column().w_fill().gap(2.0).children(|ui| {
+                ui.row().gap(8.0).items_center().children(|ui| {
+                    // 上方分段标题已是「新建数据源」，这里说明当前步骤，避免同一标题连出三次。
+                    ui.text("填写数据源信息")
+                        .text_size(13.0)
+                        .font_semibold()
+                        .text_color(theme::text());
+                    ui_kit::chip(ui, &kind_label, theme::purple(), theme::purple_bg());
+                    if form.push_only {
+                        ui_kit::chip(ui, "推送型", theme::orange(), theme::orange_bg());
+                    } else {
+                        ui_kit::chip(ui, "可拉取", theme::green(), theme::green_bg());
+                    }
+                });
+                ui.text("带 * 的为必填；凭据保存后不回显，以后留空即保持不变。")
+                    .text_size(10.5)
+                    .text_color(theme::text3());
+            });
+        });
+        let fields = form.fields.clone();
+
+        Self::form_group_head(
+            ui,
+            "基本信息",
+            "标识唯一且创建后不可修改；名称可留空（默认用标识）",
+        );
+        Self::form_text_row(ui, "标识", true, |ui| {
             ui.text_input(&mut form.id)
                 .placeholder("唯一标识，如 zentao:main")
                 .w_fill();
+            ui.text("只允许字母 / 数字 / - _ : .；本机凭据文件按此标识命名")
+                .text_size(10.5)
+                .text_color(theme::text3());
         });
-        ui.row().w_fill().gap(10.0).items_center().children(|ui| {
-            ui.text("名称")
-                .text_size(12.0)
-                .text_color(theme::text2())
-                .w(150.0);
-            ui.text_input(&mut form.name).placeholder("显示名").w_fill();
+        Self::form_text_row(ui, "名称", false, |ui| {
+            ui.text_input(&mut form.name)
+                .placeholder("显示名，留空默认用标识")
+                .w_fill();
         });
-        let fields = form.fields.clone();
         if fields.iter().any(|field| field.common) {
-            ui.text("脚本 / 解释器 / 超时在「集成通用配置」里统一设置；这里只填本源专有项。")
+            ui.text("脚本 / 解释器 / 超时在「通用配置」里统一设置；这里只填本源专有项。")
                 .text_size(10.5)
                 .text_color(theme::text3());
         }
@@ -5559,23 +6612,30 @@ impl GuiApp {
             &mut form.values,
             &mut form.bools,
             &mut form.secrets,
+            false,
+            "",
         );
         if form.push_only {
-            ui.text("推送型集成：外部系统把条目推到本机（回调接入 v1 未实现）。")
+            ui.text("推送型数据源：外部系统把条目推到本机（回调接入 v1 未实现）。")
                 .text_size(11.5)
                 .text_color(theme::text3());
         }
         if let Some(error) = &form.error {
-            ui.text(format_args!("创建失败：{error}"))
-                .text_size(11.5)
-                .text_color(theme::red());
+            Self::form_error_banner(ui, "创建失败", error);
         }
-        ui.row().w_fill().gap(8.0).children(|ui| {
-            if ui.button("创建并启用").primary().small().clicked() {
+        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+            let create = ui.button("创建并启用").primary().small();
+            let create = if saving { create.loading(true) } else { create };
+            if create.clicked() && !saving {
                 intents.push(Intent::Create(form.clone()));
             }
-            if ui.button("取消").small().ghost().clicked() {
+            if ui.button("取消").small().ghost().clicked() && !saving {
                 intents.push(Intent::CancelCreate);
+            }
+            if saving {
+                ui.text("正在创建…")
+                    .text_size(11.0)
+                    .text_color(theme::text3());
             }
         });
     }
@@ -5607,7 +6667,7 @@ impl GuiApp {
                 inbox
                     .items
                     .iter()
-                    .filter(|item| !self.triage_hidden(&item.id))
+                    .filter(|item| !item.is_triaged() && !self.triage_hidden(&item.id))
                     .cloned()
                     .collect()
             })
@@ -5650,7 +6710,6 @@ impl GuiApp {
         match action {
             Some(float::FloatAction::Complete(id)) => self.send(Action::Complete(id)),
             Some(float::FloatAction::Reopen(id)) => self.send(Action::Reopen(id)),
-            Some(float::FloatAction::Postpone(id)) => self.send(Action::Postpone(id)),
             Some(float::FloatAction::Capture(title)) => {
                 self.send(Action::AddTask {
                     title,
@@ -5754,15 +6813,6 @@ impl GuiApp {
             // 拖拽停了以后补一帧让尺寸落盘（以前靠 worker 的 300ms 心跳唤醒）。
             ui.request_repaint_after(float::SIZE_SETTLE);
         }
-    }
-}
-
-/// 主题文案（监控页/设置页共用）。
-fn theme_label(theme: ThemeChoice) -> &'static str {
-    match theme {
-        ThemeChoice::System => "跟随系统",
-        ThemeChoice::Light => "亮色",
-        ThemeChoice::Dark => "暗色",
     }
 }
 
@@ -5926,7 +6976,7 @@ impl App for GuiApp {
                     if self.icon_picker_for.as_deref() == Some(id.as_str()) {
                         self.icon_picker_for = None;
                     }
-                    self.source_message = Some(format!("已删除集成：{id}"));
+                    self.source_message = Some((format!("已删除数据源：{id}"), FlashTone::Ok));
                 }
                 Update::Integrations(catalog) => {
                     self.integrations = catalog.items;
@@ -5946,18 +6996,69 @@ impl App for GuiApp {
                                 .as_deref()
                                 .map(|note| format!("（{note}）"))
                                 .unwrap_or_default();
-                            format!(
-                                "{id}：拉取 {} 条，新增 {}，丢弃 {}{note}",
-                                result.polled, result.ingested, result.dropped
+                            (
+                                format!(
+                                    "{id}：拉取 {} 条，新增 {}，丢弃 {}{note}",
+                                    result.polled, result.ingested, result.dropped
+                                ),
+                                FlashTone::Ok,
                             )
                         }
-                        Err(error) => format!("{id}：拉取失败 {error}"),
+                        Err(error) => (format!("{id}：拉取失败 {error}"), FlashTone::Err),
                     });
                 }
                 Update::SourceSaved(source) => {
-                    self.source_message = Some(format!("已保存：{}", source.id));
+                    let source = *source;
+                    if let Some(existing) = self
+                        .sources
+                        .iter_mut()
+                        .find(|existing| existing.id == source.id)
+                    {
+                        *existing = source.clone();
+                    } else {
+                        self.sources.push(source.clone());
+                    }
+                    self.saving_source = false;
+                    self.source_message = Some((format!("已保存：{}", source.id), FlashTone::Ok));
+                    self.picking = false;
                     self.editing = None;
                     self.creating = None;
+                }
+                Update::SourceToggled(source) => {
+                    let source = *source;
+                    if let Some(existing) = self
+                        .sources
+                        .iter_mut()
+                        .find(|existing| existing.id == source.id)
+                    {
+                        *existing = source.clone();
+                    } else {
+                        self.sources.push(source.clone());
+                    }
+                    self.source_message = Some((
+                        format!(
+                            "已{}：{}",
+                            if source.enabled { "启用" } else { "停用" },
+                            source.id
+                        ),
+                        FlashTone::Ok,
+                    ));
+                }
+                Update::SourceFailed {
+                    action,
+                    error,
+                    form,
+                } => {
+                    if form {
+                        if let Some(edit) = self.editing.as_mut() {
+                            edit.error = Some(error.clone());
+                        }
+                        if let Some(creating) = self.creating.as_mut() {
+                            creating.error = Some(error.clone());
+                        }
+                    }
+                    self.saving_source = false;
+                    self.source_message = Some((format!("{action}失败：{error}"), FlashTone::Err));
                 }
                 Update::Tested { id, result } => {
                     self.test_message = Some(match result {
@@ -6076,7 +7177,7 @@ impl GuiApp {
             return;
         }
         let mut intents = Vec::new();
-        for item in &inbox.items {
+        for item in inbox.items.iter().filter(|item| !item.is_triaged()) {
             let fresh = self
                 .inbox_seen
                 .as_mut()
@@ -6353,7 +7454,11 @@ fn spawn_worker(
                             let _ = tx_update.send(Update::SourceSaved(Box::new(source)));
                         }
                         Err(err) => {
-                            let _ = tx_update.send(Update::Error(err.to_string()));
+                            let _ = tx_update.send(Update::SourceFailed {
+                                action: if id.is_some() { "保存" } else { "创建" },
+                                error: err.to_string(),
+                                form: true,
+                            });
                         }
                     }
                     last_sources_at = Instant::now() - Duration::from_secs(10);
@@ -6361,7 +7466,11 @@ fn spawn_worker(
                 Ok(Action::CreateSource { body, poll }) => {
                     match client.create_source(&body) {
                         Ok(source) => {
-                            let _ = client.set_source_enabled(&source.id, true);
+                            // 建好即启用：用回包里的 enabled=true 状态刷新卡片，别显示成停用。
+                            let source = client
+                                .set_source_enabled(&source.id, true)
+                                .unwrap_or(source);
+                            let _ = tx_update.send(Update::SourceSaved(Box::new(source.clone())));
                             if poll {
                                 let result = client
                                     .poll_source(&source.id)
@@ -6371,13 +7480,16 @@ fn spawn_worker(
                                     result,
                                 });
                             }
-                            let _ = tx_update.send(Update::SourceSaved(Box::new(source)));
                             if let Ok(items) = client.integrations() {
                                 let _ = tx_update.send(Update::Integrations(items));
                             }
                         }
                         Err(err) => {
-                            let _ = tx_update.send(Update::Error(err.to_string()));
+                            let _ = tx_update.send(Update::SourceFailed {
+                                action: "创建",
+                                error: err.to_string(),
+                                form: true,
+                            });
                         }
                     }
                     last_sources_at = Instant::now() - Duration::from_secs(10);
@@ -6388,7 +7500,11 @@ fn spawn_worker(
                             let _ = tx_update.send(Update::SourceDeleted(id));
                         }
                         Err(err) => {
-                            let _ = tx_update.send(Update::Error(err.to_string()));
+                            let _ = tx_update.send(Update::SourceFailed {
+                                action: "删除",
+                                error: err.to_string(),
+                                form: false,
+                            });
                         }
                     }
                     last_sources_at = Instant::now() - Duration::from_secs(10);
@@ -6421,10 +7537,14 @@ fn spawn_worker(
                 Ok(Action::ToggleSource { id, enabled }) => {
                     match client.set_source_enabled(&id, enabled) {
                         Ok(source) => {
-                            let _ = tx_update.send(Update::SourceSaved(Box::new(source)));
+                            let _ = tx_update.send(Update::SourceToggled(Box::new(source)));
                         }
                         Err(err) => {
-                            let _ = tx_update.send(Update::Error(err.to_string()));
+                            let _ = tx_update.send(Update::SourceFailed {
+                                action: "启停",
+                                error: err.to_string(),
+                                form: false,
+                            });
                         }
                     }
                     last_sources_at = Instant::now() - Duration::from_secs(10);
@@ -6518,7 +7638,10 @@ fn spawn_worker(
             }
             if last_summary_at.elapsed() >= Duration::from_secs(2) {
                 last_summary_at = Instant::now();
-                if let Ok(inbox) = client.inbox()
+                if let Some(inbox) = client
+                    .inbox_history_limit(100)
+                    .ok()
+                    .or_else(|| client.inbox().ok())
                     && last_inbox.as_ref() != Some(&inbox)
                 {
                     last_inbox = Some(inbox.clone());
@@ -6833,45 +7956,76 @@ fn done_day_head(
     response
 }
 
-/// 「更早」分节：按本地完成日期把已排序的行切成连续分组（保持传入顺序）。
-/// 完成时间解析失败的行归到 `None` 组，仍会显示，不会静默丢掉。
-fn older_done_groups<'a>(rows: &[&'a TaskItem]) -> Vec<(Option<Date>, Vec<&'a TaskItem>)> {
-    let mut groups: Vec<(Option<Date>, Vec<&'a TaskItem>)> = Vec::new();
-    for item in rows {
-        let date = done_local_time(item.completed_at.as_deref()).map(|(date, _)| date);
-        match groups.last_mut() {
-            Some((last, bucket)) if *last == date => bucket.push(item),
-            _ => groups.push((date, vec![item])),
-        }
-    }
-    groups
-}
-
-/// 折叠入口行（昨天 / 更早）：整行可点，右侧不额外放按钮；箭头反映当前展开态。
-fn done_fold_row(ui: &mut Ui<'_>, label: &str, expanded: bool) -> cpui::Response {
+/// 回顾页一行：完成时刻 + 标题与标签 + 来源/单号/描述预览；整行点击打开右侧详情。
+fn review_row(ui: &mut Ui<'_>, item: &TaskItem, source: Option<&(String, IconName)>) -> bool {
+    let clock = done_local_time(item.completed_at.as_deref())
+        .map(|(_, clock)| clock)
+        .unwrap_or_else(|| "--:--".to_owned());
     let (_, response) = ui
         .row()
         .w_fill()
-        .h(28.0)
-        .px(8.0)
-        .gap(6.0)
+        .h(52.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(10.0)
         .items_center()
-        .rounded(6.0)
-        .hover(|style| style.bg(theme::hover()))
+        .rounded(8.0)
+        .hover(|style| style.bg(theme::row_hover()))
         .children_with_response(|ui| {
-            ui.icon(if expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .size(12.0)
-            .text_color(theme::text3());
-            ui.text(label).text_size(11.0).text_color(theme::text2());
+            ui.text(clock)
+                .text_size(11.0)
+                .mono()
+                .text_color(theme::text3())
+                .w(36.0);
+            ui_kit::dot(ui, theme::green(), 6.0);
+            ui.column().w_fill().gap(3.0).children(|ui| {
+                ui.row().w_fill().items_center().gap(6.0).children(|ui| {
+                    ui.text(&item.title)
+                        .text_size(13.0)
+                        .text_color(theme::text())
+                        .truncate()
+                        .w_fill();
+                    if item.done_source.as_deref() == Some("sync") {
+                        ui_kit::chip(ui, "自动", theme::text3(), theme::hover());
+                    }
+                    if let Some(priority) = item.priority.as_deref() {
+                        ui_kit::chip(ui, priority, priority_color(Some(priority)), theme::hover());
+                    }
+                    for tag in item.tags.iter().take(2) {
+                        ui_kit::chip(ui, &short_tag(tag), theme::text2(), theme::hover());
+                    }
+                });
+                let has_meta =
+                    source.is_some() || item.external_id.is_some() || item.description.is_some();
+                if has_meta {
+                    ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                        if let Some((name, icon)) = source {
+                            ui.icon(*icon).size(11.0).text_color(theme::text3());
+                            ui.text(name).text_size(11.0).text_color(theme::text3());
+                        } else if let Some(id) = item.source_id.as_deref() {
+                            ui.text(id).text_size(11.0).text_color(theme::text3());
+                        }
+                        if let Some(external) = item.external_id.as_deref() {
+                            ui.text(format!("#{external}"))
+                                .text_size(11.0)
+                                .mono()
+                                .text_color(theme::text3());
+                        }
+                        if let Some(description) = item.description.as_deref() {
+                            ui.text(description)
+                                .text_size(11.0)
+                                .text_color(theme::text3())
+                                .truncate()
+                                .w_fill();
+                        }
+                    });
+                }
+            });
         });
     if response.hovered() {
         ui.set_cursor(cpui::CursorIcon::Pointer);
     }
-    response
+    response.clicked()
 }
 
 /// 时间线的一行：勾选框（唯一完成/撤回入口）+ 删除线标题 + [自动] + 完成时刻 + 撤回。
@@ -6923,10 +8077,6 @@ fn done_history_row(ui: &mut Ui<'_>, item: &TaskItem, actions: &mut Vec<Action>)
 /// `2026-12-11` → `12-11`（时间线分节头用）。
 fn short_iso(iso: &str) -> String {
     iso.get(5..10).unwrap_or(iso).to_owned()
-}
-
-fn short_date(date: Date) -> String {
-    format!("{:02}-{:02}", date.month(), date.day())
 }
 
 // ---------------------------------------------------------------- 小工具
@@ -7370,6 +8520,29 @@ fn append_tags(existing: &[String], added: &[String]) -> Vec<String> {
     tags
 }
 
+/// 点选一个标签：已有就移除，没有就追加（追加不改变已有主标签顺序）。
+fn toggle_tag(tags: &[String], tag: &str) -> Vec<String> {
+    if tags.iter().any(|existing| existing == tag) {
+        tags.iter()
+            .filter(|existing| existing.as_str() != tag)
+            .cloned()
+            .collect()
+    } else {
+        append_tags(tags, &[tag.to_owned()])
+    }
+}
+
+/// 批量标签 chip 的三态：都选上 = On、部分 = Mixed、都没选 = Off。
+fn tag_pick_state(selected: usize, total: usize) -> ui_kit::TagPickState {
+    if selected == 0 || total == 0 {
+        ui_kit::TagPickState::Off
+    } else if selected >= total {
+        ui_kit::TagPickState::On
+    } else {
+        ui_kit::TagPickState::Mixed
+    }
+}
+
 /// 行内标签 chip 的文字：超过 8 个字截断，避免长标签把行撑开。
 fn short_tag(tag: &str) -> String {
     if tag.chars().count() > 8 {
@@ -7462,6 +8635,70 @@ fn needs_credential(source: &SourceItem) -> bool {
                     .unwrap_or(false)
             })
         })
+}
+
+/// 数据目录展示口径（与 qs-serve / settings 的数据目录一致）：QS_DATA_DIR > ~/.qs-todo > 临时目录。
+fn data_dir_display() -> String {
+    if let Some(dir) = std::env::var("QS_DATA_DIR")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return dir.trim_end_matches('/').to_owned();
+    }
+    if std::env::var("HOME")
+        .ok()
+        .is_some_and(|home| !home.trim().is_empty())
+    {
+        return "~/.qs-todo".to_owned();
+    }
+    std::env::temp_dir().display().to_string()
+}
+
+/// 凭据目录：`<data_dir>/creds/`（与 `qs_store::sources::creds_dir` 同口径）。
+fn creds_dir_for(data_dir: &str) -> String {
+    format!("{}/creds/", data_dir.trim_end_matches('/'))
+}
+
+/// 单个来源的凭据文件：`<data_dir>/creds/<id>.json`（明文 JSON，权限 0600）。
+fn creds_file_for(data_dir: &str, id: &str) -> String {
+    format!("{}/creds/{id}.json", data_dir.trim_end_matches('/'))
+}
+
+fn creds_dir_display() -> String {
+    creds_dir_for(&data_dir_display())
+}
+
+fn creds_file_display(id: &str) -> String {
+    creds_file_for(&data_dir_display(), id)
+}
+
+/// 设置页是否应改渲染数据源内容（兼容旧审计/旧入口）：指定 integrations 段，或正在编辑/新建数据源。
+fn settings_shows_sources(section: Option<&str>, focusing: bool) -> bool {
+    section == Some("integrations") || (focusing && section != Some("triggers"))
+}
+
+/// 概览里的凭据存储位置说明行（锁图标 + 位置 + 安全口径）。
+fn cred_storage_row(ui: &mut Ui<'_>) {
+    ui.row()
+        .w_fill()
+        .px(16.0)
+        .py(10.0)
+        .gap(10.0)
+        .items_start()
+        .children(|ui| {
+            ui.icon(IconName::Lock)
+                .size(13.0)
+                .text_color(theme::text3());
+            ui.column().w_fill().gap(2.0).children(|ui| {
+                ui.text(format!("凭据存储位置：{}", creds_dir_display()))
+                    .text_size(12.0)
+                    .text_color(theme::text());
+                ui.text("本机明文 JSON 文件（权限 0600，仅当前用户可读）；接口不回显原值、不随配置导出或同步；旧版本/机器层凭据另存于 machine.json。")
+                    .text_size(10.5)
+                    .text_color(theme::text3());
+            });
+        });
 }
 
 /// 通用配置里「长值」字段：路径 / 脚本 / CLI 独占一行，读起来不用横向滚动。
@@ -7559,20 +8796,6 @@ fn short_name(name: &str) -> String {
     }
 }
 
-fn ai_suggestions(overdue: usize, inbox: usize) -> Vec<String> {
-    let mut suggestions = Vec::new();
-    if overdue > 0 {
-        suggestions.push(format!("有 {overdue} 条超期，先决定顺延还是丢弃"));
-    }
-    if inbox > 0 {
-        suggestions.push(format!("{inbox} 条消息待分诊，清空收件箱"));
-    }
-    if suggestions.is_empty() {
-        suggestions.push("今天没有超期或待分诊，保持节奏".to_owned());
-    }
-    suggestions
-}
-
 /// 设计 `.focus::before` 的左侧绿条 + `.pulse`（8px 绿点 + 4px 光环）。
 fn pulse_dot(ui: &mut Ui<'_>) {
     ui.canvas(16.0, 16.0).paint(|painter| {
@@ -7595,6 +8818,32 @@ fn inbox_colhead(ui: &mut Ui<'_>, text: &str) {
         .px(14.0)
         .items_center()
         .children(|ui| ui_kit::section_label(ui, text));
+}
+
+/// 消息状态徽标：未分诊 / 已转待办 / 已判无效 / 已做 / 其他。
+fn triage_badge(item: &InboxItem) -> (&'static str, Color, Color) {
+    if !item.is_triaged() {
+        return ("待分诊", theme::purple(), theme::purple_bg());
+    }
+    match item.triage_state.as_deref() {
+        Some("valid") => ("已转待办", theme::green(), theme::green_bg()),
+        Some("invalid") => ("已判无效", theme::text2(), theme::hover()),
+        Some("done") => ("已做", theme::accent(), theme::accent_weak()),
+        Some("other") => ("其他", theme::text2(), theme::hover()),
+        _ => ("已处理", theme::text2(), theme::hover()),
+    }
+}
+
+/// 消息时间：今天只显示 HH:MM，更早显示 MM-DD HH:MM；已处理看处理时间。
+fn inbox_time_label(item: &InboxItem) -> String {
+    let Some(iso) = item.handled_at() else {
+        return "—".to_owned();
+    };
+    match done_local_time(Some(iso)) {
+        Some((date, clock)) if date == Date::today() => clock,
+        Some((date, clock)) => format!("{:02}-{:02} {clock}", date.month(), date.day()),
+        None => clock(iso),
+    }
 }
 
 /// 行间发丝线（设计：左右各内缩 8px）。
@@ -7645,16 +8894,6 @@ fn settings_row(
     });
 }
 
-/// 看板单格：大数字 + 小标签（今日页 4 格，和监控页 kpi_card 分开：这里不占卡面）。
-fn board_stat(ui: &mut Ui<'_>, label: &str, value: &str) {
-    ui.column().gap(0.0).children(|ui| {
-        ui.text(value)
-            .text_size(17.0)
-            .font_weight(FontWeight::SEMIBOLD);
-        ui.text(label).text_size(10.5).text_color(theme::text3());
-    });
-}
-
 pub(crate) fn kpi_card(ui: &mut Ui<'_>, label: &str, value: &str, hint: &str) {
     ui.container(
         cpui::Style::column()
@@ -7672,94 +8911,6 @@ pub(crate) fn kpi_card(ui: &mut Ui<'_>, label: &str, value: &str, hint: &str) {
             .font_semibold()
             .text_color(theme::text());
         ui.text(hint).text_size(11.0).text_color(theme::text3());
-    });
-}
-
-fn legend(ui: &mut Ui<'_>, color: Color, label: &str) {
-    ui.row().gap(5.0).items_center().children(|ui| {
-        ui_kit::dot(ui, color, 5.0);
-        ui.text(label).text_size(11.0).text_color(theme::text3());
-    });
-}
-
-/// 近 7 日新增/完成柱状图（新增灰、完成蓝），canvas 自绘。
-fn trend_chart(ui: &mut Ui<'_>, days: &[crate::client::DayStats]) {
-    if days.is_empty() {
-        ui.text("暂无统计")
-            .text_size(11.5)
-            .text_color(theme::text3());
-        return;
-    }
-    let created: u64 = days.iter().map(|day| day.created).sum();
-    let done: u64 = days.iter().map(|day| day.done).sum();
-    let max = created.max(done).max(1);
-    // 服务端按日期倒序返回（今天在前），图表按时间正序画。
-    let data: Vec<(f32, f32, String)> = days
-        .iter()
-        .rev()
-        .map(|day| {
-            let label = day
-                .date
-                .get(day.date.len().saturating_sub(5)..)
-                .unwrap_or(&day.date);
-            (
-                day.created as f32 / max as f32,
-                day.done as f32 / max as f32,
-                label.to_owned(),
-            )
-        })
-        .collect();
-    ui.canvas(Sizing::FILL, 112.0).paint(move |painter| {
-        let (width, height) = painter.size();
-        let count = data.len().max(1);
-        let slot = width / count as f32;
-        let baseline = height - 20.0;
-        let inset = painter.theme().muted;
-        let accent = painter.theme().accent;
-        let grid = painter.theme().border;
-        let label_color = painter.theme().muted_foreground;
-        painter.rect(Rect::new(0.0, baseline, width, 1.0), grid);
-        let font = cpui::Font::ui(10.0);
-        for (index, (created, done, label)) in data.iter().enumerate() {
-            let bar_width = (slot * 0.18).max(3.0);
-            let left = index as f32 * slot + slot * 0.28;
-            let created_height = created * (baseline - 8.0);
-            let done_height = done * (baseline - 8.0);
-            if created_height < 1.5 {
-                painter.rect(Rect::new(left, baseline - 2.0, bar_width, 2.0), inset);
-            } else {
-                painter.rounded(
-                    Rect::new(left, baseline - created_height, bar_width, created_height),
-                    2.0,
-                    inset,
-                );
-            }
-            if done_height < 1.5 {
-                painter.rect(
-                    Rect::new(left + bar_width + 3.0, baseline - 2.0, bar_width, 2.0),
-                    accent,
-                );
-            } else {
-                painter.rounded(
-                    Rect::new(
-                        left + bar_width + 3.0,
-                        baseline - done_height,
-                        bar_width,
-                        done_height,
-                    ),
-                    2.0,
-                    accent,
-                );
-            }
-            let label_width = painter.measure(font, label);
-            let center = index as f32 * slot + slot * 0.5;
-            painter.text(
-                font,
-                (center - label_width / 2.0, baseline + 6.0),
-                label,
-                label_color,
-            );
-        }
     });
 }
 
@@ -7901,6 +9052,89 @@ mod tests {
         assert!(form.build().is_err());
     }
 
+    #[test]
+    fn edit_form_skips_empty_optional_and_locator_fields() {
+        let item = SourceItem {
+            id: "pif:mine".to_owned(),
+            kind: "aws.pif".to_owned(),
+            name: "PIF".to_owned(),
+            enabled: true,
+            config_schema: json!({
+                "type": "object",
+                "properties": {
+                    "base_url": {"type": "string", "title": "服务地址"},
+                    "module": {"type": "string", "title": "模块过滤"},
+                    "limit": {"type": "integer", "title": "最多条数"},
+                    "python": {"type": "string", "title": "Python 解释器", "x-locator": true},
+                    "aws_pif_script": {"type": "string", "title": "PIF 脚本", "x-locator": true}
+                },
+                "required": ["base_url"]
+            }),
+            config: json!({"base_url": "https://zentao.example.com"}),
+            has_credential: false,
+            status: Value::Null,
+        };
+        let form = EditForm::from_item(&item);
+        assert!(!form.has_credential);
+        assert_eq!(form.fields.iter().filter(|field| field.locator).count(), 2);
+        let body = form.build().expect("可选字段/x-locator 留空不应报错");
+        let config = body["config"].as_object().expect("config");
+        assert_eq!(config.len(), 1, "空的可选字段与 x-locator 字段不下发");
+        assert_eq!(config["base_url"], json!("https://zentao.example.com"));
+        assert!(body.get("credentials").is_none());
+    }
+
+    #[test]
+    fn edit_form_tracks_saved_credential_for_secret_status() {
+        let saved = EditForm::from_item(&source());
+        assert!(saved.has_credential, "已有凭据的源编辑时应显示「已保存」");
+        let mut item = source();
+        item.has_credential = false;
+        assert!(!EditForm::from_item(&item).has_credential);
+    }
+
+    #[test]
+    fn new_form_requires_secret_values() {
+        let mut form = NewForm::from_template(&zentao_template());
+        form.id = "zentao:main".to_owned();
+        form.values.insert(
+            "base_url".to_owned(),
+            "https://zentao.example.com".to_owned(),
+        );
+        form.values
+            .insert("execution_id".to_owned(), "42".to_owned());
+        let error = form.build().expect_err("必填凭据为空应拒绝");
+        assert!(
+            error.contains("访问令牌"),
+            "错误应指出缺的凭据字段：{error}"
+        );
+        form.secrets.insert("token".to_owned(), "secret".to_owned());
+        assert!(form.build().is_ok());
+    }
+
+    #[test]
+    fn credential_storage_paths_match_creds_dir() {
+        assert_eq!(creds_dir_for("/tmp/qs-ui-copy"), "/tmp/qs-ui-copy/creds/");
+        assert_eq!(creds_dir_for("/tmp/qs-ui-copy/"), "/tmp/qs-ui-copy/creds/");
+        assert_eq!(
+            creds_file_for("/tmp/qs-ui-copy", "gitlab:open-aws"),
+            "/tmp/qs-ui-copy/creds/gitlab:open-aws.json"
+        );
+    }
+
+    #[test]
+    fn settings_compat_renders_sources_when_integrations_or_focusing() {
+        assert!(settings_shows_sources(Some("integrations"), false));
+        assert!(settings_shows_sources(None, true));
+        assert!(settings_shows_sources(Some("integrations"), true));
+        assert!(!settings_shows_sources(None, false));
+        assert!(!settings_shows_sources(Some("triggers"), false));
+        assert!(
+            !settings_shows_sources(Some("triggers"), true),
+            "triggers 段优先"
+        );
+    }
+
     fn zentao_template() -> IntegrationTemplate {
         IntegrationTemplate {
             kind: "zentao".to_owned(),
@@ -7983,28 +9217,6 @@ mod tests {
     }
 
     #[test]
-    fn older_done_groups_split_by_local_date_and_keep_order() {
-        let mut first = task();
-        first.completed_at = Some("2026-12-11T12:00:00.000Z".to_owned());
-        let mut second = task();
-        second.completed_at = Some("2026-12-11T13:00:00.000Z".to_owned());
-        let mut third = task();
-        third.completed_at = Some("2026-12-10T12:00:00.000Z".to_owned());
-        let mut unknown = task();
-        unknown.completed_at = None;
-
-        let rows = vec![&first, &second, &third, &unknown];
-        let groups = older_done_groups(&rows);
-        assert_eq!(groups.len(), 3, "同一本地日的行合成一组，未知时间单独一组");
-        assert_eq!(groups[0].1.len(), 2);
-        assert_eq!(groups[1].1.len(), 1);
-        assert!(groups[0].0.is_some());
-        assert_ne!(groups[0].0, groups[1].0);
-        assert_eq!(groups[2].0, None);
-        assert_eq!(groups[2].1.len(), 1);
-    }
-
-    #[test]
     fn due_buckets_follow_local_today() {
         let today = Date::new(2026, 12, 8).expect("date");
         assert_eq!(
@@ -8061,6 +9273,23 @@ mod tests {
         );
         assert_eq!(append_tags(&[], &added), vec!["客户A", "工作"]);
         assert_eq!(append_tags(&existing, &[]), vec!["工作"]);
+    }
+
+    #[test]
+    fn toggle_tag_adds_removes_and_keeps_primary() {
+        let tags = vec!["工作".to_owned()];
+        assert_eq!(toggle_tag(&tags, "客户A"), vec!["工作", "客户A"]);
+        assert_eq!(toggle_tag(&tags, "工作"), Vec::<String>::new());
+        assert_eq!(toggle_tag(&[], "工作"), vec!["工作"]);
+    }
+
+    #[test]
+    fn tag_pick_state_covers_none_partial_and_all() {
+        use ui_kit::TagPickState::{Mixed, Off, On};
+        assert_eq!(tag_pick_state(0, 3), Off);
+        assert_eq!(tag_pick_state(0, 0), Off);
+        assert_eq!(tag_pick_state(1, 3), Mixed);
+        assert_eq!(tag_pick_state(3, 3), On);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use qs_core::error::{ErrorCode, QsError};
 use qs_core::time::{format_ts, parse_ts};
-use qs_core::views::{ViewSpec, is_entity_view, project, view};
+use qs_core::views::{INBOX_HISTORY_DEFAULT_FIELDS, ViewSpec, is_entity_view, project, view};
 
 use crate::{Db, Result, StoreError};
 
@@ -75,11 +75,20 @@ pub fn run(db: &Db, view_name: &str, params: &HashMap<String, String>) -> Result
         return summary_run(db, params);
     }
     let (spec, entity_id) = resolve_spec(view_name)?;
-    let fields = select_fields(spec, params)?;
+    let history = parse_history(spec, params)?;
+    let fields = select_fields(spec, params, history)?;
     let filters = parse_filters(spec, params)?;
     let order = parse_order(spec, params)?;
     let limit = parse_limit(params);
-    let entities = entity_rows(db, spec, &fields, &filters, entity_id.as_deref(), order)?;
+    let entities = entity_rows(
+        db,
+        spec,
+        &fields,
+        &filters,
+        entity_id.as_deref(),
+        order,
+        history,
+    )?;
     if let Some(id) = entity_id.as_deref()
         && entities.is_empty()
     {
@@ -89,8 +98,8 @@ pub fn run(db: &Db, view_name: &str, params: &HashMap<String, String>) -> Result
             json!({ "id": id }),
         )));
     }
-    let stats = compute_stats(db, spec, &filters, entity_id.as_deref())?;
-    let total = count_rows(db, spec, &filters, entity_id.as_deref())?;
+    let stats = compute_stats(db, spec, &filters, entity_id.as_deref(), history)?;
+    let total = count_rows(db, spec, &filters, entity_id.as_deref(), history)?;
     let rev = max_rev(db)?;
     let items: Vec<Map<String, Value>> = entities
         .into_iter()
@@ -117,7 +126,7 @@ const SUMMARY_DEFAULT_DAYS: u32 = 7;
 /// 窗口默认最近 7 天；`stats` 额外给当前未完成/逾期数。日报 md 渲染复用本结果。
 fn summary_run(db: &Db, params: &HashMap<String, String>) -> Result<ViewResult> {
     let spec = view("summary-stats").expect("summary view registered");
-    let fields = select_fields(spec, params)?;
+    let fields = select_fields(spec, params, false)?;
     let days = match params.get("days") {
         Some(raw) => raw.parse::<u32>().map_err(|_| {
             StoreError::Core(QsError::with_details(
@@ -322,10 +331,51 @@ fn resolve_spec(name: &str) -> Result<(&'static ViewSpec, Option<String>)> {
     Ok((spec, None))
 }
 
-/// `fields=` 选择并校验白名单（空/缺省 = 默认字段集）。
-fn select_fields(spec: &ViewSpec, params: &HashMap<String, String>) -> Result<Vec<&'static str>> {
+/// `history=1`（或 true）开启 inbox 历史模式：返回全部未删除消息（待分诊 + 已分诊）
+/// 及每条最新一条未删除分诊记录；缺省 / 空值 / 0 / false 保持默认 inbox（仅待分诊）。
+/// 非法取值或用于非 inbox 视图返回 `invalid_argument`。
+pub fn parse_history(spec: &ViewSpec, params: &HashMap<String, String>) -> Result<bool> {
+    let Some(raw) = params.get("history") else {
+        return Ok(false);
+    };
+    let enabled = match raw.trim() {
+        "1" | "true" => true,
+        "0" | "false" | "" => false,
+        other => {
+            return Err(StoreError::Core(QsError::with_details(
+                ErrorCode::InvalidArgument,
+                "history must be 0 or 1",
+                json!({ "field": "history", "value": other }),
+            )));
+        }
+    };
+    if enabled && spec.name != "inbox" {
+        return Err(StoreError::Core(QsError::with_details(
+            ErrorCode::InvalidArgument,
+            format!("history is not supported for view {}", spec.name),
+            json!({ "field": "history", "view": spec.name }),
+        )));
+    }
+    Ok(enabled)
+}
+
+/// 缺省字段集：inbox 历史模式用扩展集（追加分诊结果/处理时间），其余沿用注册表默认。
+fn default_fields(spec: &ViewSpec, history: bool) -> Vec<&'static str> {
+    if spec.name == "inbox" && history {
+        INBOX_HISTORY_DEFAULT_FIELDS.to_vec()
+    } else {
+        spec.default_fields.to_vec()
+    }
+}
+
+/// `fields=` 选择并校验白名单（空/缺省 = 默认字段集；历史模式缺省 = 历史扩展集）。
+fn select_fields(
+    spec: &ViewSpec,
+    params: &HashMap<String, String>,
+    history: bool,
+) -> Result<Vec<&'static str>> {
     let Some(raw) = params.get("fields") else {
-        return Ok(spec.default_fields.to_vec());
+        return Ok(default_fields(spec, history));
     };
     let mut out: Vec<&'static str> = Vec::new();
     for item in raw.split(',') {
@@ -345,7 +395,7 @@ fn select_fields(spec: &ViewSpec, params: &HashMap<String, String>) -> Result<Ve
         }
     }
     if out.is_empty() {
-        return Ok(spec.default_fields.to_vec());
+        return Ok(default_fields(spec, history));
     }
     Ok(out)
 }
@@ -459,8 +509,14 @@ fn is_time_field(field: &str) -> bool {
     )
 }
 
-fn entity_table(spec: &ViewSpec) -> &'static str {
+/// inbox 历史模式的 FROM：LEFT JOIN 每条消息最新一条未删除分诊记录（无则 tr.* 为 NULL）。
+const INBOX_HISTORY_TABLE: &str = "items i LEFT JOIN triage tr ON tr.id = (\
+    SELECT r.id FROM triage r WHERE r.item_id = i.id AND r.deleted_at IS NULL \
+    ORDER BY r.created_at DESC, r.id DESC LIMIT 1)";
+
+fn entity_table(spec: &ViewSpec, history: bool) -> &'static str {
     match spec.name {
+        "inbox" if history => INBOX_HISTORY_TABLE,
         "inbox" => "items i",
         "executions" => "executions e",
         "sources" => "sources s",
@@ -506,17 +562,18 @@ fn entity_rows(
     filters: &[Filter],
     entity_id: Option<&str>,
     order: ViewOrder,
+    history: bool,
 ) -> Result<Vec<Map<String, Value>>> {
-    let (where_sql, params) = build_where(spec, filters, entity_id);
+    let (where_sql, params) = build_where(spec, filters, entity_id, history);
     let select = fields
         .iter()
-        .map(|f| column_expr(spec, f))
+        .map(|f| column_expr(spec, f, history))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
         "SELECT {select} FROM {} WHERE {where_sql} ORDER BY {}",
-        entity_table(spec),
-        order_by(spec, order)
+        entity_table(spec, history),
+        order_by(spec, order, history)
     );
     let mut stmt = db.conn().prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
@@ -532,11 +589,12 @@ fn count_rows(
     spec: &ViewSpec,
     filters: &[Filter],
     entity_id: Option<&str>,
+    history: bool,
 ) -> Result<u64> {
-    let (where_sql, params) = build_where(spec, filters, entity_id);
+    let (where_sql, params) = build_where(spec, filters, entity_id, history);
     let sql = format!(
         "SELECT COUNT(*) FROM {} WHERE {where_sql}",
-        entity_table(spec)
+        entity_table(spec, history)
     );
     let mut stmt = db.conn().prepare(&sql)?;
     let total: i64 = stmt.query_row(rusqlite::params_from_iter(params), |row| row.get(0))?;
@@ -574,7 +632,7 @@ fn parse_order(spec: &ViewSpec, params: &HashMap<String, String>) -> Result<View
     }
 }
 
-fn order_by(spec: &ViewSpec, order: ViewOrder) -> &'static str {
+fn order_by(spec: &ViewSpec, order: ViewOrder, history: bool) -> &'static str {
     if order == ViewOrder::Manual {
         // 手动顺序：拖拽命令把 sort 写成 0,1,2…；created_at/id 兜底保证稳定。
         return "t.sort, t.created_at, t.id";
@@ -583,6 +641,8 @@ fn order_by(spec: &ViewSpec, order: ViewOrder) -> &'static str {
         "today" => "t.due_at IS NULL, t.due_at, t.updated_at, t.id",
         "tasks" => "t.updated_at DESC, t.id",
         "task/{id}" => "t.id",
+        // 历史模式：已分诊按处理时间、未分诊按收到时间统一倒序；id 兜底保证稳定。
+        "inbox" if history => "COALESCE(tr.created_at, i.received_at) DESC, i.id",
         "inbox" => "i.received_at DESC, i.id",
         "executions" => "e.started_at DESC, e.id",
         "triggers" => "g.updated_at DESC, g.id",
@@ -595,7 +655,7 @@ fn order_by(spec: &ViewSpec, order: ViewOrder) -> &'static str {
 }
 
 /// SELECT 列表映射：字段 → SQL 表达式（`executing` 由执行中派生）。
-fn column_expr(spec: &ViewSpec, field: &str) -> String {
+fn column_expr(spec: &ViewSpec, field: &str, history: bool) -> String {
     if field == "executing" {
         return "(SELECT 1 FROM executions ex WHERE ex.task_id = t.id AND ex.status = 'running' \
                 AND ex.deleted_at IS NULL LIMIT 1)"
@@ -609,7 +669,32 @@ fn column_expr(spec: &ViewSpec, field: &str) -> String {
         ("logs" | "triage", "at") => format!("{alias}.created_at"),
         // inbox 的 source 是注册表 id（列名 source_id），展示层仍叫 source。
         ("inbox", "source") => format!("{alias}.source_id"),
+        // 历史模式：`triaged` 由是否有最新未删除分诊行派生；其余取 JOIN 的 triage 列。
+        ("inbox", "triaged") => {
+            if history {
+                "CASE WHEN tr.id IS NULL THEN 0 ELSE 1 END".to_owned()
+            } else {
+                "0".to_owned()
+            }
+        }
+        ("inbox", "triage_id") => inbox_triage_expr("tr.id", history),
+        ("inbox", "triage_state") => inbox_triage_expr("tr.state", history),
+        ("inbox", "triage_task_id") => inbox_triage_expr("tr.task_id", history),
+        ("inbox", "triage_dispatch_id") => inbox_triage_expr("tr.dispatch_id", history),
+        ("inbox", "triage_reason") => inbox_triage_expr("tr.reason", history),
+        ("inbox", "triage_note") => inbox_triage_expr("tr.note", history),
+        ("inbox", "triage_actor") => inbox_triage_expr("tr.actor", history),
+        ("inbox", "triage_at") => inbox_triage_expr("tr.created_at", history),
         _ => format!("{alias}.{field}"),
+    }
+}
+
+/// 分诊列只在历史模式有 JOIN；默认 inbox 请求这些字段时返回 NULL（容错，不报错）。
+fn inbox_triage_expr(expr: &str, history: bool) -> String {
+    if history {
+        expr.to_owned()
+    } else {
+        "NULL".to_owned()
     }
 }
 
@@ -623,7 +708,9 @@ fn row_to_map(
         let value: SqlValue = row.get(idx)?;
         let json = match (*field, value) {
             ("executing", SqlValue::Integer(v)) => json!(v != 0),
-            ("enabled" | "dry_run" | "auto_complete_task", SqlValue::Integer(v)) => json!(v != 0),
+            ("enabled" | "dry_run" | "auto_complete_task" | "triaged", SqlValue::Integer(v)) => {
+                json!(v != 0)
+            }
             ("executing", SqlValue::Null) => json!(false),
             // tags 契约里始终是数组（tasks.tags NOT NULL；items.tags 可空，这里补 []）。
             ("tags", SqlValue::Null) => json!([]),
@@ -658,11 +745,16 @@ fn compute_stats(
     spec: &ViewSpec,
     filters: &[Filter],
     entity_id: Option<&str>,
+    history: bool,
 ) -> Result<Value> {
     if spec.stats.is_empty() {
         return Ok(json!({}));
     }
-    let (where_sql, params) = build_where(spec, filters, entity_id);
+    // inbox 的计数只在历史模式提供；默认 inbox 保持原 `{}`（待分诊数看 page.total）。
+    if spec.name == "inbox" && !history {
+        return Ok(json!({}));
+    }
+    let (where_sql, params) = build_where(spec, filters, entity_id, history);
     let mut out = Map::new();
     let alias = entity_alias(spec);
     for stat in spec.stats {
@@ -680,11 +772,17 @@ fn compute_stats(
             }
             "running" => format!("SUM(CASE WHEN {alias}.status = 'running' THEN 1 ELSE 0 END)"),
             "lost" => format!("SUM(CASE WHEN {alias}.status = 'lost' THEN 1 ELSE 0 END)"),
+            "triaged" if spec.name == "inbox" => {
+                "SUM(CASE WHEN tr.id IS NOT NULL THEN 1 ELSE 0 END)".to_owned()
+            }
+            "untriaged" if spec.name == "inbox" => {
+                "SUM(CASE WHEN tr.id IS NULL THEN 1 ELSE 0 END)".to_owned()
+            }
             _ => "0".to_owned(),
         };
         let sql = format!(
             "SELECT COALESCE({expr}, 0) FROM {} WHERE {where_sql}",
-            entity_table(spec)
+            entity_table(spec, history)
         );
         bound.extend(params.iter().cloned());
         let mut stmt = db.conn().prepare(&sql)?;
@@ -699,8 +797,11 @@ fn build_where(
     spec: &ViewSpec,
     filters: &[Filter],
     entity_id: Option<&str>,
+    history: bool,
 ) -> (String, Vec<SqlValue>) {
     let mut clauses = vec![match spec.name {
+        // 历史模式：全部未删除消息（待分诊 + 已分诊），分诊结果由 LEFT JOIN 带出。
+        "inbox" if history => "i.deleted_at IS NULL".to_owned(),
         // 待分诊 = 未分诊：用 triage 行判断而不是 items.status（后者被适配器写成 open/opened/active）。
         "inbox" => "i.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM triage r WHERE r.item_id = i.id AND r.deleted_at IS NULL)".to_owned(),
         "executions" => "e.deleted_at IS NULL".to_owned(),
@@ -719,7 +820,7 @@ fn build_where(
         params.push(SqlValue::Text(id.to_owned()));
     }
     for filter in filters {
-        let col = column_expr(spec, &filter.field);
+        let col = column_expr(spec, &filter.field, history);
         // tags 是 JSON 数组文本：EQ 语义为「数组包含该标签」（多值 = 任一命中），NE 取反。
         if filter.field == "tags" {
             let contains = format!(
@@ -814,16 +915,50 @@ mod tests {
         let spec = view("tasks").expect("tasks view");
         let mut params = HashMap::new();
         assert_eq!(
-            select_fields(spec, &params).unwrap(),
+            select_fields(spec, &params, false).unwrap(),
             spec.default_fields.to_vec()
         );
         params.insert("fields".to_owned(), " id , title ".to_owned());
-        assert_eq!(select_fields(spec, &params).unwrap(), vec!["id", "title"]);
+        assert_eq!(
+            select_fields(spec, &params, false).unwrap(),
+            vec!["id", "title"]
+        );
         params.insert("fields".to_owned(), "secret".to_owned());
-        let err = select_fields(spec, &params).expect_err("must reject");
+        let err = select_fields(spec, &params, false).expect_err("must reject");
         let StoreError::Core(e) = err else {
             panic!("expected core error");
         };
         assert_eq!(e.code, ErrorCode::InvalidField);
+    }
+
+    #[test]
+    fn history_param_is_inbox_only_and_strict() {
+        let inbox = view("inbox").expect("inbox view");
+        let tasks = view("tasks").expect("tasks view");
+        let params = |raw: &str| HashMap::from([("history".to_owned(), raw.to_owned())]);
+
+        assert!(!parse_history(inbox, &HashMap::new()).unwrap(), "缺省关闭");
+        assert!(parse_history(inbox, &params("1")).unwrap());
+        assert!(parse_history(inbox, &params("true")).unwrap());
+        assert!(!parse_history(inbox, &params("0")).unwrap());
+        assert!(!parse_history(inbox, &params("false")).unwrap());
+        assert!(!parse_history(inbox, &params("")).unwrap(), "空值视为缺省");
+        assert!(
+            !parse_history(tasks, &params("0")).unwrap(),
+            "非 inbox 关闭无影响"
+        );
+
+        for raw in ["2", "yes"] {
+            let err = parse_history(inbox, &params(raw)).expect_err("must reject");
+            let StoreError::Core(e) = err else {
+                panic!("expected core error");
+            };
+            assert_eq!(e.code, ErrorCode::InvalidArgument);
+        }
+        let err = parse_history(tasks, &params("1")).expect_err("must reject");
+        let StoreError::Core(e) = err else {
+            panic!("expected core error");
+        };
+        assert_eq!(e.code, ErrorCode::InvalidArgument);
     }
 }

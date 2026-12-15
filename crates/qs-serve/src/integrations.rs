@@ -193,6 +193,22 @@ pub fn save_machine(data_dir: &Path, machine: &Value) -> Result<(), QsError> {
     Ok(())
 }
 
+/// 机器层是否存有该源的任一 `x-secret` 值（旧版表单/升级把凭据写在 `machine.json`）。
+///
+/// 运行时凭据 = 凭据文件 + 机器层 x-secret（机器层优先），所以判断「已有凭据」必须把
+/// 机器层算进去，否则旧源在 GUI 里会显示「未配置」。
+pub fn machine_has_secret(schema: &Value, machine: &Value) -> bool {
+    schema["properties"].as_object().is_some_and(|properties| {
+        properties.iter().any(|(key, property)| {
+            property["x-secret"].as_bool().unwrap_or(false)
+                && machine
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+        })
+    })
+}
+
 /// 某个源实例的机器值。
 pub fn machine_values(machine: &Value, source_id: &str) -> Value {
     machine["sources"][source_id]["values"]
