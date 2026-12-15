@@ -10,8 +10,7 @@
     },
     "aws:pif": {
       "values": {
-        "python": "/usr/local/bin/python3",
-        "aws_pif_script": "/path/to/your/aws-assistant/script.py"
+        "python": "python3"
       }
     }
   }

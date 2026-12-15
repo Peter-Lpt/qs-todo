@@ -41,8 +41,9 @@
   （`manifest.json` + `exec`，stdin JSON → stdout items JSON，超时整组进程杀）。
   GitLab / GitHub 共用 REST 传输层（分页/cursor/ETag 增量/429 退避）。
   外部状态回写：pull 对账 + 状态机（open/closed/deleted）+ 逐源 `mapping`/`manual` guard + 幂等 mutation；
-  外部已解决 → 本地按规则完成（禅道源配 `complete`）；列表只列待办时按 id 回查已建链的未完成任务，
-  解决/关闭后本地待办自动完成，不回写源侧（[ADR-0021](adr/0021-datasource-plugin-model.md)、
+  外部已解决 → 本地按规则完成（禅道 Bug 已解决/关闭、PIF 进入已办，对应源配 `complete`）；
+  列表只列待办时按 id 回查已建链的未完成任务，解决/关闭后本地待办自动完成，不回写源侧
+  （[ADR-0021](adr/0021-datasource-plugin-model.md)、
   [ADR-0023](adr/0023-plugin-extension.md)、[ADR-0025](adr/0025-reconcile.md)、
   [ADR-0026](adr/0026-rest-transport.md)）。
 - **agent 接入**：`agent/` 提供 skill、Claude Code hooks、DSH 包装器；`claim / beat / note / done` 只走
@@ -80,8 +81,8 @@ curl -s 127.0.0.1:8787/v1/capabilities
   小窗内的 Popover / Select 会被窗口边界裁切，模态只封本窗。macOS 的 Dock / 菜单栏能力由 `qs-app` 直接用
   AppKit 补齐，其他平台为 no-op。
 - **数据源验证**：GitLab / GitHub / 禅道任务走公开 REST，本地 mock 覆盖成功 / 401 / 超时 / 分页 / 坏条目；
-  禅道「我的 Bug」内置脚本、PIF / WPS 桥接同样由 mock 与假 CLI 脚本覆盖；端到端联调仍需真实地址与凭据。
-  WPS 真实表格链接待提供，PIF 本机列表当前为 0 条。部分上游字段（如只有日期的截止时间）刻意不映射进
+  禅道「我的 Bug」内置 Rust、PIF 项目内置精简脚本、WPS 桥接由 mock / 假 CLI 覆盖；端到端联调仍需真实地址与凭据。
+  WPS 真实表格链接待提供；PIF 已在本机真机验证待办与已办回查（处理后待办自动完成）。部分上游字段（如只有日期的截止时间）刻意不映射进
   `due_at`，留在 `ext` 里。
 - **凭据**：机器层 `machine.json` / 兼容的 `<data>/creds/` 都是本地明文文件（`0600`），响应中脱敏；
   不是服务端加密方案，共享机器需自行评估。

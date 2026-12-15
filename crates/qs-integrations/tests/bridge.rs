@@ -174,6 +174,53 @@ exit 2
 }
 
 #[test]
+fn pif_refresh_reads_history_and_marks_handled_as_closed() {
+    let temp = TempDir::new();
+    let script = temp.script(
+        "pif_history.sh",
+        r#"#!/bin/sh
+case "$*" in
+  *"--history"*) ;;
+  *) echo "missing --history: $*" >&2; exit 2 ;;
+esac
+cat <<'JSON'
+{"command":"pif","count":1,"items":[{
+  "pif_no":"PIF202612460091",
+  "title":"(协同)(处理)PIF202612460091-[2026-12-15]-形状规则不生效-示例客户",
+  "state":"read",
+  "app_id":"com.crmpaas.apps.service",
+  "process_inst_id":"A011de",
+  "form_open_url":"https://example.com/form/open?id=1",
+  "fields":{"案件状态":"Proof","最近更新":"2026-12-15 11:05:08"},
+  "opinions":[],
+  "files":[]
+}]}
+JSON
+"#,
+    );
+    let config = json!({
+        "python": "sh",
+        "aws_pif_script": as_str(&script),
+        "timeout_ms": 5000
+    });
+    let adapter = adapter_for("aws.pif").expect("adapter");
+    let items = adapter
+        .refresh(&config, None, &["PIF202612460091".to_owned()])
+        .expect("refresh");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].external_id, "PIF202612460091");
+    assert_eq!(items[0].state.as_deref(), Some("closed"));
+    assert_eq!(items[0].status.as_deref(), Some("Proof"));
+    assert_eq!(items[0].title, "形状规则不生效-示例客户");
+    assert!(
+        adapter
+            .refresh(&config, None, &[])
+            .expect("empty refresh")
+            .is_empty()
+    );
+}
+
+#[test]
 fn command_failures_map_to_failure_kinds() {
     let temp = TempDir::new();
     let auth = temp.script(

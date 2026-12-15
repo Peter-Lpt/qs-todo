@@ -14,7 +14,7 @@
 | `zentao.tasks` | REST v1 | pull | 执行（execution）下任务 → canonical item，需要 token |
 | `gitlab.issues` | REST v4 | pull | GitLab issue，支持多实例 |
 | `github.issues` | REST v3 | pull | GitHub issue，支持多实例 |
-| `aws.pif` | 本机命令（x-locator） | pull | 复用 aws-assistant 登录态；脚本路径属机器层 |
+| `aws.pif` | 本机命令（x-locator） | pull | 项目内置精简脚本，复用 aws-assistant 登录态；脚本覆盖路径属机器层 |
 | `wps.sheet` | 本机命令（x-locator） | pull | 金山文档智能表格按列名成待办；脚本路径属机器层 |
 
 `integrations/<plugin_id>/` 下放该插件的 `schema.json`（表单与校验的唯一事实源）和 README。
@@ -28,7 +28,7 @@
 | [`zentao.tasks/`](zentao.tasks/README.md) | 禅道执行任务（REST v1） |
 | [`gitlab.issues/`](gitlab.issues/README.md) | GitLab issue（REST v4） |
 | [`github.issues/`](github.issues/README.md) | GitHub issue（REST v3） |
-| [`aws.pif/`](aws.pif/README.md) | AWS PIF（本机 CLI 桥接） |
+| [`aws.pif/`](aws.pif/README.md) | AWS PIF（项目内置精简脚本） |
 | [`wps.sheet/`](wps.sheet/README.md) | WPS 智能表格（本机 CLI 桥接） |
 
 ## 三种接入方式

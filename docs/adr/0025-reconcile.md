@@ -48,4 +48,8 @@
 - **规则选择**：对「外部状态即真相」的源（禅道 Bug）配 `reconcile_mode=complete` +
   `reconcile_guard=none`——本地手改/撤回不再阻止「外部已关闭 → 本地完成」。写回仍是
   `done_source=sync` 的普通 `task.complete`，可撤回、可 undo，不丢备注与截止日。
-
+- **PIF 同款缺口**：PIF 处理后从待办盒子消失，项目脚本 `pif` 默认只列待办；「已办」盒子仍保留
+  处理记录。PIF adapter 的 `refresh` 用脚本 `pif --history <编号...>` 回查已办，命中即按
+  `closed` 并入本批（已办 = 我的处理节点已提交，PIF 本身可能仍在 Proof/Finash）；
+  `status_map` 补上平台字典 `CS.PIF.STATUS` 的英文值（New/Accept/Execute/Proof/Finash/
+  Closed/Cancel），避免状态落 `other`。PIF 源也配 `complete` + `none`。

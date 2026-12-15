@@ -34,8 +34,8 @@
     "aws_pif_script": {
       "type": "string",
       "x-locator": true,
-      "title": "PIF 拉取脚本",
-      "description": "aws-assistant skill 里 pif.py 的绝对路径（机器配置）"
+      "title": "PIF 脚本覆盖（可选）",
+      "description": "默认使用项目内置 integrations/aws.pif/pif.py；仅调试/测试时填脚本绝对路径覆盖"
     },
     "reconcile_mode": {
       "type": "string",

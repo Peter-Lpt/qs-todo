@@ -267,7 +267,7 @@ fn bridge_poll_reports_missing_cli_as_config_error() {
     fixture.add_source(
         "pif:missing",
         "pif",
-        json!({ "script": "/nonexistent/aws.py", "python": "python3" }),
+        json!({ "aws_pif_script": "/nonexistent/aws.py", "python": "python3" }),
         None,
     );
 
@@ -337,7 +337,7 @@ fn poll_enabled_once_skips_sources_without_cursor() {
     fixture.add_source(
         "pif:default",
         "pif",
-        json!({ "python": "python3", "script": "/nonexistent/aws.py" }),
+        json!({ "python": "python3", "aws_pif_script": "/nonexistent/aws.py" }),
         None,
     );
 

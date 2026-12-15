@@ -22,9 +22,10 @@ ADR-0012 把「集成 = schema + adapter」定为框架契约，但最初只到�
 - 只依赖 workspace 已有库：`reqwest`（blocking + rustls）、`serde`、`serde_json`、`thiserror`、
   `time`；**不依赖** `qs-core`/`qs-store`/`qs-api`/`cpui`，也不碰 `rusqlite`。
 - 本 crate 不认识数据库；配置（`config`）与凭据（`Credentials`）都由调用方以内存形式注入；
-  `poll` 只返回 canonical item 批次（ADR-0011 的 `qs.item.v1` 形状）。唯一例外是三份本机 CLI 桥接渠道：
-  外部命令路径允许「配置值 → 环境变量」回落（`QS_PIF_SCRIPT` / `QS_WPS_CLI` / `QS_WPS_RESOLVE_SCRIPT` /
-  `QS_ZENTAO_BUGS_SCRIPT`），两者都缺时报配置错，仓库不含任何本机路径。
+  `poll` 只返回 canonical item 批次（ADR-0011 的 `qs.item.v1` 形状）。本机 CLI 桥接渠道（`wps.sheet` 等）：
+  外部命令路径允许「配置值 → 环境变量」回落（`QS_WPS_CLI` / `QS_WPS_RESOLVE_SCRIPT` / `QS_ZENTAO_BUGS_SCRIPT`），
+  两者都缺时报配置错，仓库不含任何本机路径；`aws.pif` 默认用编译期内嵌的项目精简脚本
+  （`integrations/aws.pif/pif.py`），仅在调试/测试时用 `aws_pif_script` / `QS_PIF_SCRIPT` 覆盖。
 - 理由：适配层是**最不稳定的一层**（上游 API 会变、新增渠道频繁），放独立 crate 才能让
   「加渠道」不触发内核重编译/重测；同时 `ci/check-deps.sh` 的分层规则（core 无网络库、
   rusqlite 只在 store、cpui 只在 app）天然不允许把 reqwest 塞进内核。

@@ -11,7 +11,7 @@
 //!
 //! 超时不用新依赖：`try_wait` 轮询 + 读线程把管道读空（子进程写满 pipe 不会卡死）。
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -38,11 +38,34 @@ pub fn run(
     args: &[String],
     timeout: Duration,
 ) -> Result<CommandOutput, AdapterError> {
+    run_inner(program, args, None, timeout)
+}
+
+/// 执行本机命令，把 `input` 从 stdin 送入（用于项目内置脚本，不落临时文件）。
+pub fn run_with_stdin(
+    program: &str,
+    args: &[String],
+    input: &str,
+    timeout: Duration,
+) -> Result<CommandOutput, AdapterError> {
+    run_inner(program, args, Some(input), timeout)
+}
+
+fn run_inner(
+    program: &str,
+    args: &[String],
+    stdin_text: Option<&str>,
+    timeout: Duration,
+) -> Result<CommandOutput, AdapterError> {
     let program = expand_tilde(program);
     let mut command = Command::new(&program);
     command
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
@@ -57,6 +80,15 @@ pub fn run(
     }
     if let Some(stderr) = child.stderr.take() {
         read_async(stderr, 1, sender);
+    }
+    if let Some(text) = stdin_text
+        && let Some(mut pipe) = child.stdin.take()
+    {
+        let text = text.to_owned();
+        // 单独写线程：子进程不读 stdin 或提前退出时不会卡住主流程。
+        thread::spawn(move || {
+            let _ = pipe.write_all(text.as_bytes());
+        });
     }
 
     let deadline = Instant::now() + timeout;
@@ -100,6 +132,21 @@ pub fn run(
 /// 执行命令并把 stdout 解析成 JSON。
 pub fn run_json(program: &str, args: &[String], timeout: Duration) -> Result<Value, AdapterError> {
     let output = run(program, args, timeout)?;
+    parse_json(program, &output)
+}
+
+/// 从 stdin 送入脚本文本并解析 stdout JSON。
+pub fn run_json_with_stdin(
+    program: &str,
+    args: &[String],
+    input: &str,
+    timeout: Duration,
+) -> Result<Value, AdapterError> {
+    let output = run_with_stdin(program, args, input, timeout)?;
+    parse_json(program, &output)
+}
+
+fn parse_json(program: &str, output: &CommandOutput) -> Result<Value, AdapterError> {
     let text = output.stdout.trim();
     if text.is_empty() {
         return Err(AdapterError::config(format!(
@@ -264,6 +311,14 @@ mod tests {
         .expect("json");
         assert_eq!(value["items"].as_array().map(Vec::len), Some(2));
         assert!(expand_tilde("~/x").ends_with("/x"));
+    }
+
+    #[test]
+    fn feeds_stdin_to_command() {
+        let args = ["-c".to_owned(), "cat".to_owned()];
+        let value = run_json_with_stdin("sh", &args, r#"{"items":[1,2]}"#, Duration::from_secs(5))
+            .expect("json from stdin");
+        assert_eq!(value["items"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]
