@@ -1443,6 +1443,26 @@ impl GuiApp {
             .unwrap_or(0)
     }
 
+    /// 当前超期未完成数（本地日界；与今日页右栏「超期」同口径）。
+    fn overdue_count(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.status != "done"
+                            && matches!(
+                                due_bucket(item.due_at.as_deref(), Date::today()),
+                                DueBucket::Overdue(_)
+                            )
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     /// 今天完成的条数（本地日界）：和今日时间线/回顾页同口径，按任务的完成时刻数，
     /// 避免 reopened→done 的多次完成事件把「今日已完成」算得比时间线多。
     /// 完成历史尚未拉到（旧 serve 或首屏）时退回 90 天看板 / 7 天摘要兜底。
@@ -3950,23 +3970,7 @@ impl GuiApp {
         // 「今日完成度」只看今天完成的量，分母是今天完成 + 当前待办；
         // 不能用全量已完成任务（历史累计），否则昨天以前完成的会被算进今天。
         let (done, total) = today_progress(self.done_today_count(), todo);
-        let overdue = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        item.status != "done"
-                            && matches!(
-                                due_bucket(item.due_at.as_deref(), Date::today()),
-                                DueBucket::Overdue(_)
-                            )
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
+        let overdue = self.overdue_count();
         let running = self.running_count();
         let inbox = self.inbox_total();
         let mut open_inbox = false;
@@ -4766,18 +4770,91 @@ impl GuiApp {
             .as_ref()
             .map(|snapshot| snapshot.done_history.clone())
             .unwrap_or_default();
-        let total_done = self.done_count();
         let truncated = self
             .snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.done_total > snapshot.done_history.len());
-        let matches_range = |date: Date| match range {
-            ReviewRange::Today => date == today,
-            ReviewRange::Yesterday => date == today.add_days(-1),
-            ReviewRange::ThisWeek => date >= monday && date <= today,
-            ReviewRange::LastWeek => date >= monday.add_days(-7) && date < monday,
-            ReviewRange::ThisMonth => date.year() == today.year() && date.month() == today.month(),
-            ReviewRange::All => true,
+        // 看板统计（不受搜索词影响）：完成按时间线去重计数，新建来自 90 天变更统计。
+        let in_range = |item: &TaskItem| {
+            done_local_time(item.completed_at.as_deref())
+                .map_or(range == ReviewRange::All, |(date, _)| {
+                    review_in_range(date, range, today, monday)
+                })
+        };
+        let range_done = all_done.iter().filter(|item| in_range(item)).count();
+        let active_days = all_done
+            .iter()
+            .filter_map(|item| {
+                let (date, _) = done_local_time(item.completed_at.as_deref())?;
+                review_in_range(date, range, today, monday).then_some(iso_date(date))
+            })
+            .collect::<BTreeSet<_>>()
+            .len();
+        let range_days = match range {
+            ReviewRange::Today | ReviewRange::Yesterday => 1,
+            ReviewRange::ThisWeek => monday.days_until(today) + 1,
+            ReviewRange::LastWeek => 7,
+            ReviewRange::ThisMonth => i64::from(today.day()),
+            ReviewRange::All => 0,
+        };
+        let avg = if range_days > 0 {
+            range_done as f64 / range_days as f64
+        } else {
+            0.0
+        };
+        let done_kpi = if range == ReviewRange::All {
+            self.snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.done_total)
+                .unwrap_or(range_done)
+                .max(range_done)
+        } else {
+            range_done
+        };
+        let done_hint = if range == ReviewRange::All {
+            format!("全部完成 · 活跃 {active_days} 天")
+        } else if range_days <= 1 {
+            "本地日界 · 按完成时间".to_owned()
+        } else {
+            format!("日均 {avg:.1} 条 · 活跃 {active_days} 天")
+        };
+        let created_window = review_created_window(range, today);
+        let (created_kpi, created_hint) = match self.board.as_ref() {
+            Some(board) => (
+                board_created_between(board, (created_window.0, created_window.1)).to_string(),
+                format!("{}新建任务", created_window.2),
+            ),
+            None => ("—".to_owned(), "统计暂不可用".to_owned()),
+        };
+        let todo = self
+            .board
+            .as_ref()
+            .map(|board| board.todo)
+            .unwrap_or(self.todo_count() as u64);
+        let overdue = self
+            .board
+            .as_ref()
+            .map(|board| board.overdue)
+            .unwrap_or(self.overdue_count() as u64);
+        let (chart_start, chart_end, chart_label) = review_chart_window(range, today);
+        let chart_days = review_chart_days(chart_start, chart_end, self.board.as_ref(), &all_done);
+        let chart_done = chart_days.iter().map(|day| day.done).sum();
+        let chart_created = chart_days.iter().map(|day| day.created).sum();
+        let source_stats = review_source_stats(&all_done, range, today, monday, &source_map);
+        let dashboard = ReviewDashboard {
+            range_label: range.label(),
+            done: done_kpi,
+            done_hint,
+            created: created_kpi,
+            created_hint,
+            todo,
+            overdue,
+            chart_title: format!("{chart_label}新增 / 完成"),
+            chart_done,
+            chart_created,
+            chart_days: &chart_days,
+            sources: &source_stats,
+            source_total: range_done,
         };
         let filtered: Vec<TaskItem> = all_done
             .iter()
@@ -4785,7 +4862,7 @@ impl GuiApp {
                 let Some((date, _)) = done_local_time(item.completed_at.as_deref()) else {
                     return range == ReviewRange::All;
                 };
-                if !matches_range(date) {
+                if !review_in_range(date, range, today, monday) {
                     return false;
                 }
                 if query.is_empty() {
@@ -4821,9 +4898,8 @@ impl GuiApp {
         day_groups.sort_by_key(|(day, _)| std::cmp::Reverse(*day));
         let shown: usize = day_groups.iter().map(|(_, rows)| rows.len()).sum();
         let subtitle = format!(
-            "{} · 共 {} 条已完成 · 当前 {} 条{}",
+            "{} · 共 {} 条完成记录{}",
             range.label(),
-            total_done,
             shown,
             if truncated {
                 "（页面只加载最近 200 条完成记录）"
@@ -4840,6 +4916,7 @@ impl GuiApp {
                 .gap(theme::SECTION_GAP)
                 .children(|ui| {
                     page_head(ui, "回顾", &subtitle, |_ui| {});
+                    review_dashboard(ui, &dashboard);
                     ui.row()
                         .w_fill()
                         .items_start()
@@ -7956,6 +8033,436 @@ fn done_day_head(
     response
 }
 
+// ---------------------------------------------------------------- 回顾看板
+
+/// 回顾页时间范围判定：按本地日界（周一为一周起点）。
+fn review_in_range(date: Date, range: ReviewRange, today: Date, monday: Date) -> bool {
+    match range {
+        ReviewRange::Today => date == today,
+        ReviewRange::Yesterday => date == today.add_days(-1),
+        ReviewRange::ThisWeek => date >= monday && date <= today,
+        ReviewRange::LastWeek => date >= monday.add_days(-7) && date < monday,
+        ReviewRange::ThisMonth => date.year() == today.year() && date.month() == today.month(),
+        ReviewRange::All => true,
+    }
+}
+
+/// 看板「新增」的统计窗口：(起, 止, 文案)；`All` 用 90 天看板全窗口。
+fn review_created_window(
+    range: ReviewRange,
+    today: Date,
+) -> (Option<Date>, Option<Date>, &'static str) {
+    let monday = today.add_days(-(today.weekday() as i64));
+    match range {
+        ReviewRange::Today => (Some(today), Some(today), "今天"),
+        ReviewRange::Yesterday => {
+            let day = today.add_days(-1);
+            (Some(day), Some(day), "昨天")
+        }
+        ReviewRange::ThisWeek => (Some(monday), Some(today), "本周"),
+        ReviewRange::LastWeek => (Some(monday.add_days(-7)), Some(monday.add_days(-1)), "上周"),
+        ReviewRange::ThisMonth => (
+            Date::new(today.year(), today.month(), 1).or(Some(today)),
+            Some(today),
+            "本月",
+        ),
+        ReviewRange::All => (None, None, "近 90 天"),
+    }
+}
+
+/// 趋势图窗口：(起, 止, 标题前缀)。今天/昨天补到近 7 天作对照；全部取 90 天看板。
+fn review_chart_window(range: ReviewRange, today: Date) -> (Date, Date, &'static str) {
+    let monday = today.add_days(-(today.weekday() as i64));
+    match range {
+        ReviewRange::Today => (today.add_days(-6), today, "近 7 天"),
+        ReviewRange::Yesterday => (today.add_days(-7), today.add_days(-1), "近 7 天"),
+        ReviewRange::ThisWeek => (monday, today, "本周"),
+        ReviewRange::LastWeek => (monday.add_days(-7), monday.add_days(-1), "上周"),
+        ReviewRange::ThisMonth => (
+            Date::new(today.year(), today.month(), 1).unwrap_or(today),
+            today,
+            "本月",
+        ),
+        ReviewRange::All => (today.add_days(-89), today, "近 90 天"),
+    }
+}
+
+/// 看板里的「新建」数：来自 `summary-stats`（变更日志按本地日聚合），
+/// 窗口两端均为 `None` 时取整段 90 天；日期缺失/非法直接跳过。
+fn board_created_between(board: &SummaryStats, window: (Option<Date>, Option<Date>)) -> u64 {
+    board
+        .days
+        .iter()
+        .filter(|day| {
+            let Some(date) = parse_iso_date(&day.date) else {
+                return false;
+            };
+            window.0.is_none_or(|from| date >= from) && window.1.is_none_or(|to| date <= to)
+        })
+        .map(|day| day.created)
+        .sum()
+}
+
+/// 趋势图一天的数据：新建取变更日志，完成取时间线（同一任务只算一次）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReviewDayStat {
+    date: Date,
+    created: u64,
+    done: u64,
+}
+
+/// 生成趋势图窗口内逐日数据（按日期正序，缺口补 0）。
+fn review_chart_days(
+    start: Date,
+    end: Date,
+    board: Option<&SummaryStats>,
+    done: &[TaskItem],
+) -> Vec<ReviewDayStat> {
+    let mut done_by_day: HashMap<String, u64> = HashMap::new();
+    for item in done {
+        if let Some((date, _)) = done_local_time(item.completed_at.as_deref()) {
+            *done_by_day.entry(iso_date(date)).or_insert(0) += 1;
+        }
+    }
+    let created_by_day: HashMap<String, u64> = board
+        .map(|board| {
+            board
+                .days
+                .iter()
+                .filter_map(|day| {
+                    parse_iso_date(&day.date).map(|date| (iso_date(date), day.created))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let span = start.days_until(end);
+    (0..=span.max(0))
+        .map(|offset| {
+            let date = start.add_days(offset);
+            let key = iso_date(date);
+            ReviewDayStat {
+                date,
+                created: created_by_day.get(&key).copied().unwrap_or(0),
+                done: done_by_day.get(&key).copied().unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+/// 完成来源分布的一行。
+#[derive(Debug, Clone, PartialEq)]
+struct ReviewSourceStat {
+    name: String,
+    icon: IconName,
+    tint: Color,
+    count: usize,
+}
+
+/// 按来源汇总所选范围内的完成数；同数按来源名排序，超过 5 种合并为「其他」。
+fn review_source_stats(
+    done: &[TaskItem],
+    range: ReviewRange,
+    today: Date,
+    monday: Date,
+    source_map: &HashMap<String, (String, IconName)>,
+) -> Vec<ReviewSourceStat> {
+    let mut counts: HashMap<Option<String>, usize> = HashMap::new();
+    for item in done {
+        let date = done_local_time(item.completed_at.as_deref()).map(|(date, _)| date);
+        let matched = match date {
+            Some(date) => review_in_range(date, range, today, monday),
+            None => range == ReviewRange::All,
+        };
+        if !matched {
+            continue;
+        }
+        let key = item
+            .source_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let mut rows: Vec<ReviewSourceStat> = counts
+        .into_iter()
+        .map(|(id, count)| match id.as_deref() {
+            Some(id) => {
+                let (name, icon) = source_map
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| (id.to_owned(), ui_kit::source_icon(id, None)));
+                ReviewSourceStat {
+                    name,
+                    icon,
+                    tint: ui_kit::source_tint(id),
+                    count,
+                }
+            }
+            None => ReviewSourceStat {
+                name: "未标记来源".to_owned(),
+                icon: IconName::Inbox,
+                tint: theme::text3(),
+                count,
+            },
+        })
+        .collect();
+    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    if rows.len() > 5 {
+        let rest: usize = rows.drain(5..).map(|row| row.count).sum();
+        rows.push(ReviewSourceStat {
+            name: "其他".to_owned(),
+            icon: IconName::Inbox,
+            tint: theme::text3(),
+            count: rest,
+        });
+    }
+    rows
+}
+
+/// 回顾页看板数据（由 `review_page` 组装，视图只负责画）。
+struct ReviewDashboard<'a> {
+    range_label: &'static str,
+    done: usize,
+    done_hint: String,
+    created: String,
+    created_hint: String,
+    todo: u64,
+    overdue: u64,
+    chart_title: String,
+    chart_done: u64,
+    chart_created: u64,
+    chart_days: &'a [ReviewDayStat],
+    sources: &'a [ReviewSourceStat],
+    source_total: usize,
+}
+
+/// 回顾页看板：4 个 KPI + 趋势图 + 完成来源分布；窄窗时图表与来源落成单列。
+fn review_dashboard(ui: &mut Ui<'_>, data: &ReviewDashboard<'_>) {
+    let wide = ui.window_size().0 >= theme::RAIL_MIN_WIDTH;
+    ui.column().w_fill().gap(10.0).children(|ui| {
+        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+            ui_kit::section_label(ui, "统计看板");
+            ui.text(format!("{} · 按本地日界", data.range_label))
+                .text_size(10.5)
+                .text_color(theme::text3());
+        });
+        if wide {
+            ui.row().w_fill().gap(12.0).children(|ui| {
+                kpi_card(ui, "已完成", &data.done.to_string(), &data.done_hint);
+                kpi_card(ui, "新增", &data.created, &data.created_hint);
+                kpi_card(ui, "待办", &data.todo.to_string(), "当前未完成");
+                kpi_card(ui, "超期", &data.overdue.to_string(), "当前已超期");
+            });
+        } else {
+            ui.column().w_fill().gap(12.0).children(|ui| {
+                ui.row().w_fill().gap(12.0).children(|ui| {
+                    kpi_card(ui, "已完成", &data.done.to_string(), &data.done_hint);
+                    kpi_card(ui, "新增", &data.created, &data.created_hint);
+                });
+                ui.row().w_fill().gap(12.0).children(|ui| {
+                    kpi_card(ui, "待办", &data.todo.to_string(), "当前未完成");
+                    kpi_card(ui, "超期", &data.overdue.to_string(), "当前已超期");
+                });
+            });
+        }
+        if wide {
+            ui.row()
+                .w_fill()
+                .items_start()
+                .gap(theme::RAIL_GAP)
+                .children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .children(|ui| review_trend_card(ui, data));
+                    ui.column()
+                        .w(theme::RAIL_W)
+                        .children(|ui| review_source_card(ui, data));
+                });
+        } else {
+            ui.column().w_fill().gap(theme::SECTION_GAP).children(|ui| {
+                review_trend_card(ui, data);
+                review_source_card(ui, data);
+            });
+        }
+    });
+}
+
+fn review_trend_card(ui: &mut Ui<'_>, data: &ReviewDashboard<'_>) {
+    ui_kit::card(ui).children(|ui| {
+        ui.container(Style::row().h(40.0).px(16.0).gap(10.0).items_center())
+            .children(|ui| {
+                ui_kit::section_label(ui, &data.chart_title);
+                ui.spacer();
+                ui.text(format!(
+                    "完成 {} · 新增 {}",
+                    data.chart_done, data.chart_created
+                ))
+                .text_size(10.5)
+                .text_color(theme::text3());
+            });
+        ui.container(
+            Style::row()
+                .w_fill()
+                .px(16.0)
+                .gap(14.0)
+                .pb(6.0)
+                .items_center(),
+        )
+        .children(|ui| {
+            legend(ui, theme::inset(), "新增");
+            legend(ui, theme::accent(), "完成");
+        });
+        ui.container(Style::row().w_fill().px(16.0).pb(14.0))
+            .children(|ui| {
+                review_trend_chart(ui, data.chart_days);
+            });
+    });
+}
+
+fn review_source_card(ui: &mut Ui<'_>, data: &ReviewDashboard<'_>) {
+    ui_kit::card(ui).children(|ui| {
+        ui_kit::card_head(ui, "完成来源");
+        if data.sources.is_empty() {
+            ui.row().w_fill().px(16.0).pb(16.0).children(|ui| {
+                ui.text("所选范围内还没有完成记录")
+                    .text_size(11.5)
+                    .text_color(theme::text3());
+            });
+            return;
+        }
+        for source in data.sources {
+            let share = if data.source_total == 0 {
+                0.0
+            } else {
+                source.count as f32 / data.source_total as f32
+            };
+            let (tint, count) = (source.tint, source.count);
+            ui.column()
+                .w_fill()
+                .px(16.0)
+                .pt(6.0)
+                .pb(8.0)
+                .gap(5.0)
+                .children(|ui| {
+                    ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                        ui.icon(source.icon).size(13.0).text_color(tint);
+                        ui.text(&source.name)
+                            .text_size(12.0)
+                            .text_color(theme::text())
+                            .w_fill()
+                            .truncate();
+                        ui.text(format!("{count}"))
+                            .text_size(12.0)
+                            .font_semibold()
+                            .text_color(theme::text());
+                        ui.text(format!("{:.0}%", share * 100.0))
+                            .text_size(10.5)
+                            .text_color(theme::text3())
+                            .w(34.0)
+                            .text_align(Align::End);
+                    });
+                    ui.canvas(Sizing::FILL, 3.0).paint(move |p| {
+                        let (w, h) = p.size();
+                        p.rounded(Rect::new(0.0, 0.0, w, h), h / 2.0, p.theme().muted);
+                        if count > 0 {
+                            let filled = (w * share).max(h);
+                            p.rounded(Rect::new(0.0, 0.0, filled, h), h / 2.0, tint);
+                        }
+                    });
+                });
+        }
+    });
+}
+
+fn legend(ui: &mut Ui<'_>, color: Color, label: &str) {
+    ui.row().gap(5.0).items_center().children(|ui| {
+        ui_kit::dot(ui, color, 5.0);
+        ui.text(label).text_size(11.0).text_color(theme::text3());
+    });
+}
+
+/// 回顾看板趋势柱状图：新增灰、完成蓝；柱宽随天数收窄，标签按步长抽稀避免重叠。
+fn review_trend_chart(ui: &mut Ui<'_>, days: &[ReviewDayStat]) {
+    if days.is_empty() {
+        ui.text("暂无统计")
+            .text_size(11.5)
+            .text_color(theme::text3());
+        return;
+    }
+    let max = days
+        .iter()
+        .map(|day| day.created.max(day.done))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let count = days.len();
+    let stride = (count / 6).max(1);
+    let data: Vec<(f32, f32, Option<String>)> = days
+        .iter()
+        .enumerate()
+        .map(|(index, day)| {
+            let label = (index % stride == 0 || index + 1 == count)
+                .then(|| format!("{}/{}", day.date.month(), day.date.day()));
+            (
+                day.created as f32 / max as f32,
+                day.done as f32 / max as f32,
+                label,
+            )
+        })
+        .collect();
+    ui.canvas(Sizing::FILL, 132.0).paint(move |p| {
+        let (width, height) = p.size();
+        let baseline = height - 18.0;
+        let top = 6.0;
+        let slot = width / data.len().max(1) as f32;
+        let bar_width = (slot * 0.3).clamp(if data.len() <= 2 { 8.0 } else { 1.0 }, 14.0);
+        let pair_gap = (slot * 0.12).clamp(1.0, 3.0);
+        let pair_width = bar_width * 2.0 + pair_gap;
+        let muted = p.theme().muted;
+        let accent = p.theme().accent;
+        let grid = p.theme().border;
+        let label_color = p.theme().muted_foreground;
+        p.rect(Rect::new(0.0, baseline, width, 1.0), grid);
+        let font = cpui::Font::ui(10.0);
+        for (index, (created, done, label)) in data.iter().enumerate() {
+            let center = index as f32 * slot + slot * 0.5;
+            let left = center - pair_width * 0.5;
+            let available = baseline - top;
+            let created_height = created * available;
+            let done_height = done * available;
+            if created_height < 1.5 {
+                p.rect(Rect::new(left, baseline - 2.0, bar_width, 2.0), muted);
+            } else {
+                p.rounded(
+                    Rect::new(left, baseline - created_height, bar_width, created_height),
+                    2.0,
+                    muted,
+                );
+            }
+            let done_left = left + bar_width + pair_gap;
+            if done_height < 1.5 {
+                p.rect(Rect::new(done_left, baseline - 2.0, bar_width, 2.0), accent);
+            } else {
+                p.rounded(
+                    Rect::new(done_left, baseline - done_height, bar_width, done_height),
+                    2.0,
+                    accent,
+                );
+            }
+            if let Some(label) = label {
+                let label_width = p.measure(font, label);
+                p.text(
+                    font,
+                    (center - label_width / 2.0, baseline + 6.0),
+                    label,
+                    label_color,
+                );
+            }
+        }
+    });
+}
+
 /// 回顾页一行：完成时刻 + 标题与标签 + 来源/单号/描述预览；整行点击打开右侧详情。
 fn review_row(ui: &mut Ui<'_>, item: &TaskItem, source: Option<&(String, IconName)>) -> bool {
     let clock = done_local_time(item.completed_at.as_deref())
@@ -9530,5 +10037,232 @@ mod tests {
             previous,
             json!({ "priority": "P1", "description": "旧描述" })
         );
+    }
+
+    fn done_at(ts: &str, source_id: Option<&str>) -> TaskItem {
+        let mut item = task();
+        item.status = "done".to_owned();
+        item.completed_at = Some(ts.to_owned());
+        item.source_id = source_id.map(str::to_owned);
+        item
+    }
+
+    fn summary_with_days(days: &[(&str, u64, u64)]) -> SummaryStats {
+        SummaryStats {
+            rev: 1,
+            days: days
+                .iter()
+                .map(|(date, created, done)| crate::client::DayStats {
+                    date: (*date).to_owned(),
+                    created: *created,
+                    done: *done,
+                })
+                .collect(),
+            todo: 2,
+            overdue: 1,
+        }
+    }
+
+    #[test]
+    fn review_windows_follow_range_week_and_month() {
+        let today = Date::new(2026, 12, 15).expect("date");
+        let monday = today.add_days(-(today.weekday() as i64));
+        assert_eq!(
+            review_chart_window(ReviewRange::Today, today),
+            (today.add_days(-6), today, "近 7 天")
+        );
+        assert_eq!(
+            review_chart_window(ReviewRange::Yesterday, today),
+            (today.add_days(-7), today.add_days(-1), "近 7 天")
+        );
+        assert_eq!(
+            review_chart_window(ReviewRange::ThisWeek, today),
+            (monday, today, "本周")
+        );
+        assert_eq!(
+            review_chart_window(ReviewRange::LastWeek, today),
+            (monday.add_days(-7), monday.add_days(-1), "上周")
+        );
+        assert_eq!(
+            review_chart_window(ReviewRange::ThisMonth, today),
+            (Date::new(2026, 12, 1).expect("month start"), today, "本月")
+        );
+        assert_eq!(
+            review_chart_window(ReviewRange::All, today),
+            (today.add_days(-89), today, "近 90 天")
+        );
+
+        assert_eq!(
+            review_created_window(ReviewRange::Today, today),
+            (Some(today), Some(today), "今天")
+        );
+        assert_eq!(
+            review_created_window(ReviewRange::LastWeek, today),
+            (Some(monday.add_days(-7)), Some(monday.add_days(-1)), "上周")
+        );
+        assert_eq!(
+            review_created_window(ReviewRange::All, today),
+            (None, None, "近 90 天")
+        );
+
+        assert!(review_in_range(today, ReviewRange::Today, today, monday));
+        assert!(!review_in_range(
+            today.add_days(-1),
+            ReviewRange::Today,
+            today,
+            monday
+        ));
+        assert!(review_in_range(
+            monday,
+            ReviewRange::ThisWeek,
+            today,
+            monday
+        ));
+        assert!(!review_in_range(
+            monday.add_days(-1),
+            ReviewRange::ThisWeek,
+            today,
+            monday
+        ));
+        assert!(review_in_range(
+            monday.add_days(-7),
+            ReviewRange::LastWeek,
+            today,
+            monday
+        ));
+        assert!(!review_in_range(
+            monday,
+            ReviewRange::LastWeek,
+            today,
+            monday
+        ));
+        assert!(review_in_range(
+            Date::new(2026, 12, 1).expect("date"),
+            ReviewRange::ThisMonth,
+            today,
+            monday
+        ));
+        assert!(!review_in_range(
+            Date::new(2026, 11, 30).expect("date"),
+            ReviewRange::ThisMonth,
+            today,
+            monday
+        ));
+        assert!(review_in_range(
+            Date::new(2020, 1, 1).expect("date"),
+            ReviewRange::All,
+            today,
+            monday
+        ));
+    }
+
+    #[test]
+    fn review_chart_merges_board_created_and_timeline_done() {
+        let board = summary_with_days(&[
+            ("2026-12-11", 2, 9),
+            ("2026-12-10", 3, 5),
+            ("2026-12-09", 7, 0),
+        ]);
+        let window =
+            review_created_window(ReviewRange::Yesterday, Date::new(2026, 12, 11).unwrap());
+        assert_eq!(
+            board_created_between(&board, (window.0, window.1)),
+            3,
+            "昨天只统计 12-10 一天"
+        );
+        assert_eq!(
+            board_created_between(
+                &board,
+                (
+                    Some(Date::new(2026, 12, 10).unwrap()),
+                    Some(Date::new(2026, 12, 11).unwrap())
+                )
+            ),
+            5
+        );
+        assert_eq!(
+            board_created_between(&board, (None, None)),
+            12,
+            "全部范围用整段看板"
+        );
+
+        let ts1 = "2026-12-10T09:00:00.000Z";
+        let ts2 = "2026-12-11T09:00:00.000Z";
+        let d1 = done_local_time(Some(ts1)).expect("local").0;
+        let d2 = done_local_time(Some(ts2)).expect("local").0;
+        // 用实际本地日期反推窗口，避免测试受时区影响。
+        let (start, end) = if d1 <= d2 { (d1, d2) } else { (d2, d1) };
+        let rows = review_chart_days(
+            start,
+            end,
+            Some(&board),
+            &[done_at(ts1, None), done_at(ts1, None), done_at(ts2, None)],
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].date, start);
+        assert_eq!(rows[1].date, end);
+        assert_eq!(rows.iter().map(|row| row.done).sum::<u64>(), 3);
+        assert_eq!(
+            rows.iter().map(|row| row.created).sum::<u64>(),
+            board_created_between(&board, (Some(start), Some(end))),
+            "逐日新增之和应等于看板窗口汇总"
+        );
+        assert!(
+            review_chart_days(start, end, None, &[])
+                .iter()
+                .all(|row| row.created == 0 && row.done == 0)
+        );
+    }
+
+    #[test]
+    fn review_source_stats_groups_sorts_and_folds_rest() {
+        let ts_today = "2026-12-15T09:00:00.000Z";
+        let ts_yesterday = "2026-12-14T09:00:00.000Z";
+        let local_today = done_local_time(Some(ts_today)).expect("local").0;
+        let local_yesterday = done_local_time(Some(ts_yesterday)).expect("local").0;
+        assert!(local_today > local_yesterday, "两个时刻必须落在相邻本地日");
+        let monday = local_today.add_days(-(local_today.weekday() as i64));
+        let mut map = HashMap::new();
+        map.insert("zentao:main".to_owned(), ("禅道".to_owned(), IconName::Bug));
+        map.insert(
+            "pif:mine".to_owned(),
+            ("AWS PIF".to_owned(), IconName::Cloud),
+        );
+        let items = vec![
+            done_at(ts_today, Some("zentao:main")),
+            done_at(ts_today, Some("zentao:main")),
+            done_at(ts_today, Some("pif:mine")),
+            done_at(ts_today, None),
+            done_at(ts_yesterday, Some("pif:mine")),
+        ];
+        let rows = review_source_stats(&items, ReviewRange::Today, local_today, monday, &map);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.name.as_str(), row.count))
+                .collect::<Vec<_>>(),
+            vec![("禅道", 2), ("AWS PIF", 1), ("未标记来源", 1)]
+        );
+        let rows = review_source_stats(&items, ReviewRange::Yesterday, local_today, monday, &map);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.name.as_str(), row.count))
+                .collect::<Vec<_>>(),
+            vec![("AWS PIF", 1)]
+        );
+
+        // 超过 5 种来源时把尾部合并成「其他」，不静默丢数量。
+        let ids = ["a:1", "b:2", "c:3", "d:4", "e:5", "f:6"];
+        let mut many = HashMap::new();
+        let mut many_items = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            many.insert((*id).to_owned(), ((*id).to_owned(), IconName::Inbox));
+            for _ in 0..(6 - index) {
+                many_items.push(done_at(ts_today, Some(id)));
+            }
+        }
+        let rows = review_source_stats(&many_items, ReviewRange::All, local_today, monday, &many);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[5].name, "其他");
+        assert_eq!(rows[5].count, 1);
     }
 }
