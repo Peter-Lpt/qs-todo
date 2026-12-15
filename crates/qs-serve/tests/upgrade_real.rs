@@ -24,7 +24,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-const OLD_SCRIPT: &str = "/Users/macos/.agents/skills/zentao-bug-analyze/my_bugs.py";
+const OLD_SCRIPT: &str = "/opt/legacy/zentao-tools/my_bugs.py";
 
 #[test]
 fn v1_db_and_config_upgrade_keeps_state() {
